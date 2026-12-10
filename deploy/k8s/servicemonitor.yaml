@@ -1,0 +1,18 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: harmony-gateway
+  labels:
+    app: harmony-gateway
+spec:
+  selector:
+    matchLabels:
+      app: harmony-gateway
+  endpoints:
+    - port: http
+      path: /metrics
+      params:
+        format:
+          - prom
+      interval: 15s
+      scrapeTimeout: 5s

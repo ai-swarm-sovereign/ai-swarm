@@ -1,0 +1,205 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+jobs:
+  ci-gate:
+    uses: ./.github/workflows/ci.yml
+
+  build-binaries:
+    name: Build Standalone Binaries (${{ matrix.artifact }})
+    needs: [ci-gate]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: harmony-linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            features: ""
+            bin_name: harmony
+          - artifact: harmony-linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            features: ""
+            bin_name: harmony
+          - artifact: harmony-windows-x86_64.exe
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            features: ""
+            bin_name: harmony.exe
+          - artifact: harmony-macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            features: ""
+            bin_name: harmony
+          - artifact: harmony-linux-x86_64-cuda
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            features: "cuda"
+            bin_name: harmony
+            cuda: true
+          - artifact: harmony-windows-x86_64-cuda.exe
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            features: "cuda"
+            bin_name: harmony.exe
+            cuda: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Jimver/cuda-toolkit@v0.2.22
+        if: ${{ matrix.cuda == true }}
+        with:
+          cuda: "12.4.1"
+          method: network
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.features }}" ]; then
+            cargo build --release --locked --target "${{ matrix.target }}" --bin harmony --features "${{ matrix.features }}"
+          else
+            cargo build --release --locked --target "${{ matrix.target }}" --bin harmony
+          fi
+          mkdir -p dist-artifacts
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist-artifacts/${{ matrix.artifact }}"
+      - name: Generate CycloneDX SBOM via Syft
+        uses: anchore/sbom-action@v0
+        with:
+          path: dist-artifacts/${{ matrix.artifact }}
+          format: cyclonedx-json
+          output-file: dist-artifacts/${{ matrix.artifact }}.cdx.json
+          upload-artifact: false
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.artifact }}
+          path: dist-artifacts/*
+
+  docker-multiarch:
+    name: Multi-Arch GHCR Container Image
+    needs: [ci-gate]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set GHCR image path
+        id: meta
+        run: echo "image=ghcr.io/harmony-sovereign/harmony" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ github.ref_name }}
+            ${{ steps.meta.outputs.image }}:latest
+
+  github-release:
+    name: Publish GitHub Release + Checksums + Compose Bundle
+    needs: [build-binaries, docker-multiarch]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Package Docker Compose quickstart bundle & SHA256SUMS.txt
+        run: |
+          tar -czf release-assets/harmony-compose-bundle-${GITHUB_REF_NAME}.tar.gz \
+            docker-compose.yml .env.example deploy/compose LICENSE-AGPL LICENSE COMMERCIAL.md
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+
+  publish-npm:
+    name: Publish npm Packages (@harmony-sovereign/sdk, @harmony-sovereign/mcp-server)
+    needs: [github-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile=false
+      - run: pnpm --dir sdks/typescript build
+      - run: pnpm --dir sdks/mcp-server build
+      - name: Dry-run or publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            pnpm --dir sdks/typescript publish --access public --no-git-checks
+            pnpm --dir sdks/mcp-server publish --access public --no-git-checks
+          else
+            pnpm --dir sdks/typescript publish --access public --no-git-checks --dry-run
+            pnpm --dir sdks/mcp-server publish --access public --no-git-checks --dry-run
+          fi
+
+  publish-pypi:
+      name: Publish PyPI Package (harmony-sovereign)
+      needs: [github-release]
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@v4
+        - uses: astral-sh/setup-uv@v5
+          with:
+            python-version: "3.12"
+        - name: Build wheel and sdist
+          run: uv build --directory sdks/python
+        - name: Publish to PyPI when PYPI_TOKEN is configured
+          env:
+            UV_PUBLISH_TOKEN: ${{ secrets.PYPI_TOKEN }}
+          run: |
+            if [ -n "${UV_PUBLISH_TOKEN:-}" ]; then
+              uv publish --skip-existing sdks/python/dist/*
+            else
+              echo "PYPI_TOKEN not set; verified wheel/sdist build in dry-run mode."
+            fi
+
+  publish-crates:
+    name: Publish Permissive Crates (harmony-node)
+    needs: [github-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify or publish crates.io package
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          if [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            cargo publish -p protocol
+            cargo publish -p control-plane
+            cargo publish -p knowledge-plane
+            cargo publish -p harmony-node
+          else
+            cargo check -p harmony-node --all-targets
+            echo "CRATES_IO_TOKEN not set; skipping live crates.io upload."
+          fi

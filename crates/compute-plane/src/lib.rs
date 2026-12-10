@@ -1,0 +1,66 @@
+//! Compute plane for distributed transformer inference with KV cache management.
+//!
+//! Responsibilities:
+//! - Layer-wise forward pass execution
+//! - Speculative token verification
+//! - Distributed KV cache state machine
+//! - Hardware-agnostic inference engine trait with pluggable backends:
+//!   - `MockBackend`: deterministic, instant; the default for CI and offline use
+//!   - `LocalAiBridgeBackend`: an already-running Ollama / llama-server / LM Studio
+//!   - `CandleSliceBackend`: pure-Rust layer-sliced Llama/Qwen2 (safetensors / GGUF)
+//!   - `LlamaCppBackend` (feature `llama-cpp`, optional, needs a C++ toolchain): whole-model GGUF
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod bridge_backend;
+pub mod cache;
+pub mod candle_backend;
+pub mod early_exit;
+pub mod engine;
+pub mod grammar;
+mod grammar_pda;
+#[cfg(feature = "llama-cpp")]
+pub mod llama_backend;
+pub mod lora;
+pub mod speculation;
+pub mod tokenizer;
+pub mod turboquant;
+pub mod wire_codec;
+
+pub use bridge_backend::{
+    probe_runtime, BridgeConfig, BridgeError, DraftOutput, LocalAiBridgeBackend, RuntimeInfo,
+    RuntimeKind, WELL_KNOWN_RUNTIME_URLS,
+};
+pub use cache::{KvCacheManager, PrefixCacheMatch, PrefixKvCache};
+pub use candle_backend::{
+    apply_repetition_penalty, CandleConfig, CandleDevicePreference, CandleDrafter, CandleError,
+    CandleSliceBackend, GgufWeights, Layout, SafetensorsWeights, WeightSource, MAX_LOGIT_ROWS,
+};
+pub use early_exit::{EarlyExitGate, SoftmaxMarginEarlyExitGate};
+pub use engine::{reference_token, MockBackend};
+pub use grammar::{GrammarConstrainedDrafter, JsonGrammarMasker, PrefixValidity, VocabMaskTable};
+#[cfg(feature = "llama-cpp")]
+pub use llama_backend::LlamaCppBackend;
+pub use lora::{LoraAdapterRegistry, LoraLinearDelta, LoraTarget};
+pub use protocol::{DraftGenerator, InferenceEngine, QueryAnswerer};
+pub use speculation::{
+    verify_disco_candidates, ProgressiveSpeculationPolicy, SpeculationContext, SpeculationPolicy,
+};
+pub use tokenizer::{
+    load_tokenizer, ByteFallbackTokenizer, ChatPromptFormat, HfJsonTokenizer, SwarmTokenizer,
+};
+
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+pub enum ComputeError {
+    #[error("Inference error: {0}")]
+    InferenceError(String),
+    #[error("KV cache error: {0}")]
+    KvCacheError(String),
+    #[error("Layer range error: {0}")]
+    LayerRangeError(String),
+    #[error("Tokenizer error: {0}")]
+    Tokenizer(String),
+}
+
+pub type Result<T> = std::result::Result<T, ComputeError>;
