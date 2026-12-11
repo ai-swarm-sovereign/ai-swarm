@@ -48,18 +48,20 @@ jobs:
             features: "cuda"
             bin_name: harmony
             cuda: true
+            cuda_compute_cap: "80"
           - artifact: harmony-windows-x86_64-cuda.exe
             os: windows-latest
             target: x86_64-pc-windows-msvc
             features: "cuda"
             bin_name: harmony.exe
             cuda: true
+            cuda_compute_cap: "80"
     steps:
       - uses: actions/checkout@v4
       - uses: Jimver/cuda-toolkit@v0.2.22
         if: ${{ matrix.cuda == true }}
         with:
-          cuda: "12.4.1"
+          cuda: "12.6.0"
           method: network
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -67,6 +69,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         shell: bash
+        env:
+          CUDA_COMPUTE_CAP: ${{ matrix.cuda == true && matrix.cuda_compute_cap || '' }}
         run: |
           if [ -n "${{ matrix.features }}" ]; then
             cargo build --release --locked --target "${{ matrix.target }}" --bin harmony --features "${{ matrix.features }}"
@@ -78,7 +82,7 @@ jobs:
       - name: Generate CycloneDX SBOM via Syft
         uses: anchore/sbom-action@v0
         with:
-          path: dist-artifacts/${{ matrix.artifact }}
+          file: dist-artifacts/${{ matrix.artifact }}
           format: cyclonedx-json
           output-file: dist-artifacts/${{ matrix.artifact }}.cdx.json
           upload-artifact: false
