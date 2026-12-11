@@ -1,10 +1,7 @@
 //! Shared-secret BLAKE3 cluster admission proofs and dynamic peer-ID allowlist
 //! parsing and file hot-reloading.
 
-use super::{
-    lock, now_unix_ms, ControlPlaneNetwork, ALLOWED_PEERS_RELOAD_INTERVAL,
-    MAX_ADMISSION_REPLAY_CACHE,
-};
+use super::{lock, now_unix_ms, ControlPlaneNetwork, MAX_ADMISSION_REPLAY_CACHE};
 use protocol::serialization::WIRE_VERSION;
 use protocol::{AdmissionProof, PeerId, PeerRegister};
 use sha2::{Digest, Sha256};
@@ -18,11 +15,12 @@ use tokio::sync::watch;
 use tracing::debug;
 
 const ACK_PROOF_PREFIX: &str = "harmony-ack-v1|";
+const MIN_ALLOWLIST_RELOAD_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Shared-secret cluster admission policy enforced on LAN beacons and `PeerRegister`.
 #[derive(Debug, Clone)]
 pub struct AdmissionConfig {
-    /// 32-byte key derived from the cluster secret.
+    /// 32-byte key derived from the cluster secret (or a time-bounded invite key).
     pub secret_key: [u8; 32],
     /// Maximum allowed clock skew for replay-window validation of admission proofs.
     pub max_clock_skew: Duration,
@@ -38,6 +36,34 @@ impl AdmissionConfig {
             max_clock_skew: Duration::from_secs(30),
         }
     }
+
+    /// Construct an admission config from a signed expiring `swarm://` invite key (`sig` hex).
+    pub fn from_invite_sig(sig_hex: &str) -> Result<Self, String> {
+        let key = parse_invite_sig_hex(sig_hex).ok_or_else(|| {
+            "invalid expiring invite signature (expected 64-char hex)".to_string()
+        })?;
+        Ok(Self {
+            secret_key: key,
+            max_clock_skew: Duration::from_secs(30),
+        })
+    }
+}
+
+/// Derive a 32-byte time-bounded invite key from the cluster `secret_key` and Unix expiration timestamp.
+pub fn derive_invite_key(secret_key: &[u8; 32], exp_unix_sec: u64) -> [u8; 32] {
+    let payload = format!("harmony-invite-v1|{exp_unix_sec}");
+    *blake3::keyed_hash(secret_key, payload.as_bytes()).as_bytes()
+}
+
+/// Compute the 64-char lowercase hex signature for an expiring `swarm://` invite URI.
+pub fn sign_swarm_invite(secret_key: &[u8; 32], exp_unix_sec: u64) -> String {
+    hex_encode(&derive_invite_key(secret_key, exp_unix_sec))
+}
+
+/// Parse a 64-char hex expiring invite signature into a 32-byte key.
+pub fn parse_invite_sig_hex(sig: &str) -> Option<[u8; 32]> {
+    let bytes = hex_decode(sig.trim())?;
+    bytes.try_into().ok()
 }
 
 /// Enterprise peer-ID allowlist configuration with optional periodic file reload.
@@ -204,7 +230,7 @@ impl ControlPlaneNetwork {
         let admission = self.admission.as_ref()?;
         let timestamp_ms = now_unix_ms();
         let nonce = self.nonce.fetch_add(1, Ordering::Relaxed);
-        let tag = admission_tag(
+        let mac = admission_tag(
             &admission.secret_key,
             peer_id,
             listen_addr,
@@ -212,8 +238,16 @@ impl ControlPlaneNetwork {
             vocab_fingerprint,
             timestamp_ms,
             nonce,
-        )
-        .to_vec();
+        );
+        let tag = match self.cfg.invite_exp_sec {
+            Some(exp_sec) => {
+                let mut out = Vec::with_capacity(40);
+                out.extend_from_slice(&exp_sec.to_le_bytes());
+                out.extend_from_slice(&mac);
+                out
+            }
+            None => mac.to_vec(),
+        };
         Some(AdmissionProof {
             timestamp_ms,
             nonce,
@@ -253,9 +287,9 @@ impl ControlPlaneNetwork {
         &self,
         peer_id: &str,
         reg: &PeerRegister,
-    ) -> Result<(), String> {
+    ) -> Result<Option<u64>, String> {
         let Some(admission) = self.admission.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(proof) = reg.admission.as_ref() else {
             return Err("invalid or missing cluster key (missing admission proof)".into());
@@ -265,16 +299,51 @@ impl ControlPlaneNetwork {
         if age > admission.max_clock_skew.as_millis() as u64 {
             return Err("admission proof timestamp is outside the allowed skew".into());
         }
-        let expected = admission_tag(
-            &admission.secret_key,
-            peer_id,
-            &reg.capability.listen_addr,
-            WIRE_VERSION,
-            reg.capability.vocab_fingerprint,
-            proof.timestamp_ms,
-            proof.nonce,
-        );
-        if !constant_time_tag_eq(&proof.tag, &expected) {
+        let (expected, invite_exp_sec, provided_tag) = if proof.tag.len() == 32 {
+            if self.cfg.invite_exp_sec.is_some() {
+                return Err(
+                    "invalid or missing cluster key (invite-only node cannot admit permanent secret proofs)"
+                        .into(),
+                );
+            }
+            let expected = admission_tag(
+                &admission.secret_key,
+                peer_id,
+                &reg.capability.listen_addr,
+                WIRE_VERSION,
+                reg.capability.vocab_fingerprint,
+                proof.timestamp_ms,
+                proof.nonce,
+            );
+            (expected, None, &proof.tag[..])
+        } else if proof.tag.len() == 40 {
+            if self.cfg.invite_exp_sec.is_some() {
+                return Err(
+                    "invalid or missing cluster key (invite-only node cannot verify expiring invites)"
+                        .into(),
+                );
+            }
+            let mut exp_bytes = [0u8; 8];
+            exp_bytes.copy_from_slice(&proof.tag[..8]);
+            let exp_sec = u64::from_le_bytes(exp_bytes);
+            if now / 1000 > exp_sec {
+                return Err("cluster invite token has expired".into());
+            }
+            let invite_key = derive_invite_key(&admission.secret_key, exp_sec);
+            let expected = admission_tag(
+                &invite_key,
+                peer_id,
+                &reg.capability.listen_addr,
+                WIRE_VERSION,
+                reg.capability.vocab_fingerprint,
+                proof.timestamp_ms,
+                proof.nonce,
+            );
+            (expected, Some(exp_sec), &proof.tag[8..40])
+        } else {
+            return Err("invalid or missing cluster key (malformed admission proof length)".into());
+        };
+        if !constant_time_tag_eq(provided_tag, &expected) {
             return Err("invalid or missing cluster key (admission proof mismatch)".into());
         }
         if !self.record_admission_nonce_at(
@@ -286,7 +355,7 @@ impl ControlPlaneNetwork {
         ) {
             return Err("replayed cluster key admission proof".into());
         }
-        Ok(())
+        Ok(invite_exp_sec)
     }
 
     pub(super) fn admission_ack_reason(
@@ -294,12 +363,17 @@ impl ControlPlaneNetwork {
         responder_id: &str,
         requester_id: &str,
         request_nonce: u64,
+        invite_exp_sec: Option<u64>,
     ) -> String {
         let Some(admission) = self.admission.as_ref() else {
             return String::new();
         };
+        let ack_key = match invite_exp_sec {
+            Some(exp_sec) => derive_invite_key(&admission.secret_key, exp_sec),
+            None => admission.secret_key,
+        };
         let tag = admission_ack_tag(
-            &admission.secret_key,
+            &ack_key,
             responder_id,
             requester_id,
             WIRE_VERSION,
@@ -344,7 +418,7 @@ impl ControlPlaneNetwork {
             return;
         };
         let mut ticker =
-            tokio::time::interval(cfg.reload_interval.max(ALLOWED_PEERS_RELOAD_INTERVAL));
+            tokio::time::interval(cfg.reload_interval.max(MIN_ALLOWLIST_RELOAD_INTERVAL));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
@@ -358,11 +432,12 @@ impl ControlPlaneNetwork {
                 let metadata = std::fs::metadata(&path_clone)?;
                 let modified = metadata.modified().ok();
                 let text = std::fs::read_to_string(&path_clone)?;
-                Ok::<_, std::io::Error>((modified, parse_allowed_peers_text(&text)))
+                let digest = *blake3::hash(text.as_bytes()).as_bytes();
+                Ok::<_, std::io::Error>((modified, digest, parse_allowed_peers_text(&text)))
             })
             .await;
 
-            let (modified, from_file) = match loaded {
+            let (modified, digest, from_file) = match loaded {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) => {
                     debug!(path = %path.display(), error = %e, "allowlist reload skipped");
@@ -375,12 +450,16 @@ impl ControlPlaneNetwork {
             };
 
             let mut changed = true;
-            if let Some(ts) = modified {
-                let mut slot = lock(&net.last_allowed_file_modified);
-                if slot.is_some_and(|last| last == ts) {
+            {
+                let mut ts_slot = lock(&net.last_allowed_file_modified);
+                let mut digest_slot = lock(&net.last_allowed_file_digest);
+                if digest_slot.is_some_and(|prev| prev == digest)
+                    && modified.is_some_and(|ts| ts_slot.is_some_and(|prev_ts| prev_ts == ts))
+                {
                     changed = false;
                 } else {
-                    *slot = Some(ts);
+                    *ts_slot = modified;
+                    *digest_slot = Some(digest);
                 }
             }
             if !changed {
@@ -391,7 +470,11 @@ impl ControlPlaneNetwork {
             merged.extend(from_file);
             net.registry.set_allowed_peers(Some(merged.clone()));
 
-            for peer in net.mesh_peers() {
+            let mut active = HashSet::new();
+            active.extend(net.mesh_peers());
+            active.extend(net.transport.connected_peers());
+            active.extend(net.registry.registered().into_iter().map(|c| c.peer_id));
+            for peer in active {
                 if !merged.contains(&peer) {
                     net.forget_peer(&peer);
                 }

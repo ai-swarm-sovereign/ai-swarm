@@ -82,7 +82,7 @@ fn generate_csprng_seed() -> DiscoveryResult<Zeroizing<[u8; RECEIPT_KEY_LEN]>> {
 
 /// Write `bytes` atomically via a `.part` sibling file with restricted permissions
 /// (`0o600` on Unix; protected owner + SYSTEM + Administrators DACL on Windows).
-fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_secret_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         ensure_secret_parent_dir(parent)?;
     }

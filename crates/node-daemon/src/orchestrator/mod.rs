@@ -261,8 +261,15 @@ impl Orchestrator {
             );
         }
 
+        let has_invite = config.invite_sig.is_some();
+        if let Some(exp) = config.invite_exp_sec {
+            if crate::cli::swarm_config::now_unix_sec() > exp {
+                bail!("swarm invite token has expired (exp={exp})");
+            }
+        }
+
         let is_joining_node = !config.bootstrap_peers.is_empty() || !config.dns_seed.is_empty();
-        if config.cluster_secret.is_none() && config.cluster_secret_file.is_none() {
+        if config.cluster_secret.is_none() && config.cluster_secret_file.is_none() && !has_invite {
             if config.allow_unauthenticated_cluster {
                 if !has_allowlist {
                     warn!(
@@ -561,6 +568,25 @@ impl Orchestrator {
             );
         }
 
+        let admission = if let Some(secret) = cluster_secret.as_ref() {
+            Some(AdmissionConfig {
+                secret_key: derive_cluster_secret_key(secret),
+                max_clock_skew: Duration::from_secs(30),
+            })
+        } else if let Some(sig) = config.invite_sig.as_deref() {
+            Some(
+                AdmissionConfig::from_invite_sig(sig)
+                    .map_err(|e| anyhow::anyhow!("invalid invite signature: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let revoked_peers_file =
+            (config.data_dir.is_some() || config.probe_environment).then(|| {
+                scanner::resolve_data_dir(config.data_dir.as_deref())
+                    .join(control_plane::REVOKED_PEERS_FILENAME)
+            });
+
         let net_cfg = NetworkConfig {
             listen_addr,
             transport: TransportConfig {
@@ -594,16 +620,15 @@ impl Orchestrator {
             lan_discovery: config.lan_discovery,
             lan_discovery_port: 7778,
             lan_discovery_interval: Duration::from_secs(2),
-            admission: cluster_secret.as_ref().map(|secret| AdmissionConfig {
-                secret_key: derive_cluster_secret_key(secret),
-                max_clock_skew: Duration::from_secs(30),
-            }),
+            admission,
+            invite_exp_sec: config.invite_exp_sec,
             allowlist: (!allowed_peers.is_empty() || config.allowed_peers_file.is_some())
                 .then_some(AllowlistConfig {
                     peers: allowed_peers,
                     file_path: config.allowed_peers_file.clone(),
                     reload_interval: Duration::from_secs(2),
                 }),
+            revoked_peers_file,
             dns_seeds: config.dns_seed.clone(),
             dns_discovery_interval: Duration::from_secs(5),
         };
@@ -755,6 +780,8 @@ impl Orchestrator {
                 host,
                 port: addr.port(),
                 token: secret.to_string(),
+                exp: None,
+                sig: None,
             }
             .format_swarm_uri(),
         )

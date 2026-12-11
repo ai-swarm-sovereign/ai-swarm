@@ -28,7 +28,8 @@ mod rtt_receipts;
 mod tests;
 
 pub use admission::{
-    parse_allowed_peer_id, parse_allowed_peers_text, AdmissionConfig, AllowlistConfig,
+    derive_invite_key, parse_allowed_peer_id, parse_allowed_peers_text, parse_invite_sig_hex,
+    sign_swarm_invite, AdmissionConfig, AllowlistConfig,
 };
 pub use lan_dns::{sweep_lan_beacons, LanBeaconSummary};
 pub use p2p_weights::{is_valid_shard_name, LocalShardCatalog, P2P_SHARD_CHUNK_BYTES};
@@ -37,7 +38,7 @@ use crate::discovery::{DiscoveryError, NetworkDiscovery, Result as DiscoveryResu
 use crate::registry::{LayerPlan, PeerRegistry};
 use crate::router::{PipelineRouter, StageAssignment};
 use crate::transport::{
-    AdmissionGate, QuicTransport, RequestHandler, TransportConfig, TransportError,
+    AdmissionGate, PeerTlsAcl, QuicTransport, RequestHandler, TransportConfig, TransportError,
 };
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -76,8 +77,8 @@ const DEFAULT_LAN_DISCOVERY_PORT: u16 = 7778;
 pub(super) const DEFAULT_QUIC_PORT: u16 = 7777;
 /// Wire header for LAN beacon payloads.
 pub(super) const LAN_BEACON_MAGIC: &str = "harmony-lan-v2";
-/// Poll interval for dynamic allowlist file reloads.
-pub(super) const ALLOWED_PEERS_RELOAD_INTERVAL: Duration = Duration::from_secs(2);
+/// Filename for persisted revoked-peer identities inside `<data_dir>`.
+pub const REVOKED_PEERS_FILENAME: &str = "revoked-peers.txt";
 /// Maximum `(peer_id, timestamp_ms, nonce)` entries retained in the admission replay cache.
 pub(super) const MAX_ADMISSION_REPLAY_CACHE: usize = 4096;
 
@@ -100,8 +101,12 @@ pub struct NetworkConfig {
     pub lan_discovery_interval: Duration,
     /// Optional shared-secret cluster admission enforcement.
     pub admission: Option<AdmissionConfig>,
+    /// Optional Unix expiration timestamp (seconds) when authenticating via a signed expiring invite.
+    pub invite_exp_sec: Option<u64>,
     /// Optional identity allowlist for enterprise deployments.
     pub allowlist: Option<AllowlistConfig>,
+    /// Optional persistent denylist file of revoked peer IDs (`<data_dir>/revoked-peers.txt`).
+    pub revoked_peers_file: Option<std::path::PathBuf>,
     /// DNS seeds (headless service names or SRV names).
     pub dns_seeds: Vec<String>,
     /// Poll cadence for DNS seed refresh.
@@ -122,7 +127,9 @@ impl Default for NetworkConfig {
             lan_discovery_port: DEFAULT_LAN_DISCOVERY_PORT,
             lan_discovery_interval: Duration::from_secs(2),
             admission: None,
+            invite_exp_sec: None,
             allowlist: None,
+            revoked_peers_file: None,
             dns_seeds: Vec::new(),
             dns_discovery_interval: Duration::from_secs(5),
         }
@@ -197,6 +204,7 @@ pub struct ControlPlaneNetwork {
     dns_dial_attempts: Mutex<HashMap<SocketAddr, Instant>>,
     dns_connected_addrs: Mutex<HashMap<SocketAddr, PeerId>>,
     last_allowed_file_modified: Mutex<Option<SystemTime>>,
+    last_allowed_file_digest: Mutex<Option<[u8; 32]>>,
     admission: Option<AdmissionConfig>,
     admitted_peers: Arc<Mutex<HashSet<PeerId>>>,
     admission_replay_cache: Mutex<HashMap<(PeerId, u64, u64), u64>>,
@@ -243,7 +251,27 @@ impl ControlPlaneNetwork {
     ) -> DiscoveryResult<Arc<Self>> {
         let registry = Arc::new(PeerRegistry::new(cfg.plan));
         if let Some(allowlist) = cfg.allowlist.as_ref() {
-            registry.set_allowed_peers(Some(allowlist.peers.clone()));
+            let mut initial = allowlist.peers.clone();
+            if let Some(path) = allowlist.file_path.as_deref() {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    initial.extend(parse_allowed_peers_text(&text));
+                }
+            }
+            registry.set_allowed_peers(Some(initial));
+        }
+        if let Some(revoked_path) = cfg.revoked_peers_file.as_deref() {
+            match std::fs::read_to_string(revoked_path) {
+                Ok(text) => {
+                    registry.set_revoked_peers(parse_allowed_peers_text(&text));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(DiscoveryError::Transport(format!(
+                        "reading revoked peers file {}: {err}",
+                        revoked_path.display()
+                    )));
+                }
+            }
         }
         let handler = Arc::new(ControlHandler {
             registry: registry.clone(),
@@ -259,11 +287,16 @@ impl ControlPlaneNetwork {
         let receipt_signing_key =
             receipt_key::load_or_create_receipt_signing_key(cfg.transport.identity_dir.as_deref())?;
         let receipt_verifying_key = receipt_signing_key.verifying_key();
-        let transport = QuicTransport::bind_with_admission_gate(
+        let tls_acl = PeerTlsAcl {
+            allowed_peers: registry.allowed_peers_handle(),
+            revoked_peers: registry.revoked_peers_handle(),
+        };
+        let transport = QuicTransport::bind_with_admission_and_acl(
             cfg.listen_addr,
             cfg.transport.clone(),
             handler.clone(),
             admission_gate,
+            Some(tls_acl),
         )?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (receipt_tx, receipt_rx) = mpsc::channel::<PendingWorkReceipt>(256);
@@ -287,6 +320,7 @@ impl ControlPlaneNetwork {
             dns_dial_attempts: Mutex::new(HashMap::new()),
             dns_connected_addrs: Mutex::new(HashMap::new()),
             last_allowed_file_modified: Mutex::new(None),
+            last_allowed_file_digest: Mutex::new(None),
             admission: cfg.admission.clone(),
             admitted_peers,
             admission_replay_cache: Mutex::new(HashMap::new()),
@@ -934,6 +968,41 @@ impl ControlPlaneNetwork {
     pub fn quarantine_peer(&self, peer: &str) {
         self.registry.quarantine(peer);
         self.forget_peer(peer);
+    }
+
+    /// Permanently revoke `peer_id` across the TLS handshake verifier, registry,
+    /// active QUIC sessions, and optional `<data_dir>/revoked-peers.txt` denylist.
+    /// Returns `Ok(true)` if `peer_id` was newly revoked, `Ok(false)` if already revoked.
+    pub fn revoke_peer(&self, peer_id: &str) -> DiscoveryResult<bool> {
+        let Some(normalized) = parse_allowed_peer_id(peer_id) else {
+            return Err(DiscoveryError::Rejected(
+                "invalid peer_id (expected 64-character hex SHA-256 digest)".into(),
+            ));
+        };
+        if normalized == *self.local_peer_id() {
+            return Err(DiscoveryError::Rejected(
+                "cannot revoke the local node's own peer_id".into(),
+            ));
+        }
+        let newly_revoked = self.registry.revoke_peer(&normalized);
+        self.forget_peer(&normalized);
+        lock(&self.bootstrap).retain(|p| p != &normalized);
+        lock(&self.bootstrap_addrs).remove(&normalized);
+        if let Some(path) = self.cfg.revoked_peers_file.as_deref() {
+            let mut sorted: Vec<String> = self.registry.revoked_peers().into_iter().collect();
+            sorted.sort();
+            let mut body = sorted.join("\n");
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            receipt_key::write_secret_file_atomic(path, body.as_bytes()).map_err(|e| {
+                DiscoveryError::Transport(format!(
+                    "persisting revoked peers file {}: {e}",
+                    path.display()
+                ))
+            })?;
+        }
+        Ok(newly_revoked)
     }
 
     /// Load-balanced whole-model token verifier, never a tensor stage.

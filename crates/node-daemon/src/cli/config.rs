@@ -85,6 +85,8 @@ pub struct Config {
     pub cluster_secret_was_placeholder: bool,
     pub cluster_secret_auto_generated: bool,
     pub cluster_secret_file: Option<PathBuf>,
+    pub invite_exp_sec: Option<u64>,
+    pub invite_sig: Option<String>,
     pub allow_unauthenticated_cluster: bool,
     pub join_uri_parse_error: Option<String>,
     pub allowed_peers: Vec<String>,
@@ -237,6 +239,8 @@ impl Default for Config {
             cluster_secret_was_placeholder: false,
             cluster_secret_auto_generated: false,
             cluster_secret_file: None,
+            invite_exp_sec: None,
+            invite_sig: None,
             allow_unauthenticated_cluster: false,
             join_uri_parse_error: None,
             allowed_peers: Vec::new(),
@@ -317,7 +321,7 @@ impl From<CliArgs> for Config {
                     bench_prompts = prompts;
                     bench_max_tokens = max_tokens;
                 }
-                CliCommand::Scan { .. } | CliCommand::Setup { .. } => {}
+                CliCommand::Scan { .. } | CliCommand::Setup { .. } | CliCommand::Invite { .. } => {}
             }
         }
         if !auto_assign_layers
@@ -379,6 +383,8 @@ impl From<CliArgs> for Config {
         }
         let mut bootstrap_peers = a.bootstrap_peers;
         let mut join_uri_parse_error = None;
+        let mut invite_exp_sec = None;
+        let mut invite_sig = None;
         if let Some(raw_join) = a.join.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             match super::swarm_config::parse_swarm_uri(raw_join) {
                 Ok(parsed) => {
@@ -387,8 +393,13 @@ impl From<CliArgs> for Config {
                         bootstrap_peers.push(target);
                     }
                     if cluster_secret.is_none() {
-                        cluster_secret = Some(parsed.token);
-                        cluster_secret_was_placeholder = false;
+                        if let (Some(exp), Some(sig)) = (parsed.exp, parsed.sig) {
+                            invite_exp_sec = Some(exp);
+                            invite_sig = Some(sig);
+                        } else if !parsed.token.is_empty() {
+                            cluster_secret = Some(parsed.token);
+                            cluster_secret_was_placeholder = false;
+                        }
                     }
                 }
                 Err(err) => {
@@ -505,6 +516,8 @@ impl From<CliArgs> for Config {
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
             }),
+            invite_exp_sec,
+            invite_sig,
             allow_unauthenticated_cluster: a.allow_unauthenticated_cluster,
             join_uri_parse_error,
             allowed_peers: a.allowed_peers,

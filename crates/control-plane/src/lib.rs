@@ -16,9 +16,10 @@ pub mod transport;
 pub use async_trait::async_trait;
 pub use discovery::{DiscoveryError, MockNetworkDiscovery, NetworkDiscovery};
 pub use network::{
-    dialable_addr, is_valid_shard_name, normalize_listen_addr, parse_allowed_peer_id,
-    parse_allowed_peers_text, AdmissionConfig, AllowlistConfig, ControlPlaneNetwork,
-    LocalShardCatalog, NetworkConfig, P2P_SHARD_CHUNK_BYTES,
+    derive_invite_key, dialable_addr, is_valid_shard_name, normalize_listen_addr,
+    parse_allowed_peer_id, parse_allowed_peers_text, parse_invite_sig_hex, sign_swarm_invite,
+    AdmissionConfig, AllowlistConfig, ControlPlaneNetwork, LocalShardCatalog, NetworkConfig,
+    P2P_SHARD_CHUNK_BYTES, REVOKED_PEERS_FILENAME,
 };
 pub use registry::{
     plan_overload_slice_split, LayerPlan, PeerHealthState, PeerRegistry, PeerReputation,

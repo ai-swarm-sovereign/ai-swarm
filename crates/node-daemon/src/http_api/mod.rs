@@ -405,6 +405,8 @@ impl HttpApiState {
                 host,
                 port: addr.port(),
                 token: secret,
+                exp: None,
+                sig: None,
             }
             .format_swarm_uri(),
         )
@@ -633,6 +635,10 @@ fn build_http_router(state: HttpApiState) -> Router {
         .route(
             "/v1/swarm/token/rotate",
             post(credentials::post_token_rotate),
+        )
+        .route(
+            "/v1/swarm/peers/{peer_id}/revoke",
+            post(credentials::post_revoke_peer),
         )
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/rag/query", post(rag_query))

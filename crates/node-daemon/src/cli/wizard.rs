@@ -226,6 +226,8 @@ fn compute_join_uri_from_saved(saved: &SavedSwarmConfig, lan_ip: IpAddr) -> Opti
             host: lan_ip.to_string(),
             port,
             token,
+            exp: None,
+            sig: None,
         }
         .format_swarm_uri(),
     )
@@ -294,6 +296,13 @@ fn prompt_role_and_cluster<R: BufRead, W: Write>(
                 if raw.starts_with("swarm://") {
                     match parse_swarm_uri(&raw) {
                         Ok(parsed) => {
+                            if parsed.token.is_empty() {
+                                writeln!(
+                                    writer,
+                                    "Expiring invite URIs (?exp=&sig=) must be passed via `harmony --join <URI> contribute` rather than persisted as a permanent cluster.secret."
+                                )?;
+                                continue;
+                            }
                             let secret_path = write_cluster_secret(data_dir, &parsed.token)?;
                             return Ok((
                                 SwarmRole::WorkerOnly,
@@ -616,6 +625,8 @@ pub fn run_wizard_with_opts<R: BufRead, W: Write>(
             host: opts.lan_ip.to_string(),
             port,
             token: secret,
+            exp: None,
+            sig: None,
         }
         .format_swarm_uri()
     });

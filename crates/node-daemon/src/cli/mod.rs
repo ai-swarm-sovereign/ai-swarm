@@ -129,6 +129,18 @@ pub enum CliCommand {
         #[arg(long, action = ArgAction::SetTrue)]
         start: bool,
     },
+    /// Generate a time-bounded signed `swarm://` join invite URI without exposing the raw cluster secret.
+    Invite {
+        /// Invite lifetime (e.g. `15m`, `1h`, `24h`, `7d`, or integer seconds).
+        #[arg(long, default_value = "1h", value_name = "DURATION")]
+        ttl: String,
+        /// Override advertised host/IP in the generated `swarm://` URI (defaults to primary LAN IP).
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+        /// Override advertised QUIC port (defaults to saved `config.toml` port or 7777).
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+    },
 }
 
 /// Parsed value for `--layers`: either `"auto"` or a half-open `"START-END"` slice.

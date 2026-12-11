@@ -8,7 +8,7 @@ use crate::cli::launch::build_http_base_url_with_tls;
 use crate::orchestrator::scanner::{
     mark_credentials_revealed, mask_secret_last4, rotate_api_token,
 };
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -339,4 +339,60 @@ pub(super) async fn post_token_rotate(
         )
             .into_response(),
     )
+}
+
+/// `POST /v1/swarm/peers/{peer_id}/revoke` — permanently revokes a peer ID across
+/// TLS handshakes, active QUIC sessions, routing registry, and `<data_dir>/revoked-peers.txt`.
+pub(super) async fn post_revoke_peer(
+    State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    Path(peer_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
+        return no_store(*resp);
+    }
+    let Some(normalized) = control_plane::parse_allowed_peer_id(&peer_id) else {
+        return no_store(openai_error_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid peer_id: expected a 64-character SHA-256 hex digest.".to_string(),
+            "invalid_request_error",
+            Some("invalid_peer_id"),
+        ));
+    };
+    match state.net.revoke_peer(&normalized) {
+        Ok(newly_revoked) => {
+            tracing::warn!(
+                target: "harmony::security_audit",
+                event = "peer_revoked",
+                peer_id = %normalized,
+                newly_revoked,
+                "revoked peer identity and disconnected active QUIC sessions"
+            );
+            let revoked_peers_count = state.net.registry().revoked_peers().len();
+            no_store(
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "revoked": true,
+                        "already_revoked": !newly_revoked,
+                        "peer_id": normalized,
+                        "revoked_peers_count": revoked_peers_count,
+                    })),
+                )
+                    .into_response(),
+            )
+        }
+        Err(control_plane::DiscoveryError::Rejected(msg)) => no_store(openai_error_response(
+            StatusCode::BAD_REQUEST,
+            msg,
+            "invalid_request_error",
+            Some("peer_revoke_rejected"),
+        )),
+        Err(err) => no_store(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to persist peer revocation: {err}"),
+        )),
+    }
 }

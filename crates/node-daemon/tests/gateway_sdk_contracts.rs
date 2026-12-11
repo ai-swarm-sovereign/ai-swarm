@@ -2188,3 +2188,138 @@ async fn test_cors_denies_cross_origin_preflight_unless_allow_origins_opts_in() 
     let _ = srv2.await;
     gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_revoke_peer_http_endpoint_enforces_auth_disconnects_and_persists_denylist() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "harmony-revoke-http-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let cluster_secret = "revoke-test-cluster-secret-256bit";
+    let api_key = "r".repeat(64);
+    let http_addr = free_addr();
+    let gateway = Orchestrator::start(Config {
+        mode: NodeMode::Hybrid,
+        layers: Some((0, 8)),
+        total_layers: Some(16),
+        listen_addr: "127.0.0.1:0".into(),
+        serve_http: true,
+        http_listen_addr: http_addr.to_string(),
+        api_key: Some(api_key.clone()),
+        cluster_secret: Some(cluster_secret.to_string()),
+        data_dir: Some(temp_dir.clone()),
+        probe_environment: false,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("start gateway");
+
+    let worker_dir = temp_dir.join("worker");
+    std::fs::create_dir_all(&worker_dir).unwrap();
+    let worker = Orchestrator::start(Config {
+        mode: NodeMode::SwarmNode,
+        layers: Some((8, 16)),
+        total_layers: Some(16),
+        listen_addr: "127.0.0.1:0".into(),
+        bootstrap_peers: vec![format!(
+            "{}@{}",
+            gateway.peer_id(),
+            gateway.local_addr().unwrap()
+        )],
+        cluster_secret: Some(cluster_secret.to_string()),
+        data_dir: Some(worker_dir),
+        probe_environment: false,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("start worker");
+    let worker_id = worker.peer_id().clone();
+    assert!(gateway.network().registry().contains(&worker_id));
+    assert!(gateway.network().transport().is_connected(&worker_id));
+
+    let http = reqwest::Client::new();
+    let base_url = format!("http://{http_addr}");
+    for _ in 0..40 {
+        if http.get(format!("{base_url}/healthz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let unauth = http
+        .post(format!("{base_url}/v1/swarm/peers/{worker_id}/revoke"))
+        .send()
+        .await
+        .expect("unauth revoke");
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    let bad_id = http
+        .post(format!("{base_url}/v1/swarm/peers/not-a-peer-id/revoke"))
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .expect("bad peer id");
+    assert_eq!(bad_id.status().as_u16(), 400);
+
+    let self_revoke = http
+        .post(format!(
+            "{base_url}/v1/swarm/peers/{}/revoke",
+            gateway.peer_id()
+        ))
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .expect("self revoke");
+    assert_eq!(self_revoke.status().as_u16(), 400);
+
+    let ok = http
+        .post(format!("{base_url}/v1/swarm/peers/{worker_id}/revoke"))
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .expect("revoke worker");
+    assert_eq!(ok.status().as_u16(), 200);
+    let body: Value = ok.json().await.expect("revoke json");
+    assert_eq!(body["revoked"].as_bool(), Some(true));
+    assert_eq!(body["already_revoked"].as_bool(), Some(false));
+    assert_eq!(body["peer_id"].as_str(), Some(worker_id.as_str()));
+    assert_eq!(body["revoked_peers_count"].as_u64(), Some(1));
+
+    assert!(!gateway.network().registry().contains(&worker_id));
+    assert!(!gateway.network().transport().is_connected(&worker_id));
+
+    let revoked_path = temp_dir.join(control_plane::REVOKED_PEERS_FILENAME);
+    assert!(revoked_path.is_file());
+    let revoked_text = std::fs::read_to_string(&revoked_path).expect("read revoked-peers.txt");
+    assert!(revoked_text.contains(&worker_id));
+
+    let dial = worker
+        .network()
+        .transport()
+        .connect(gateway.local_addr().unwrap(), Some(gateway.peer_id()))
+        .await;
+    if dial.is_ok() {
+        assert!(worker
+            .network()
+            .transport()
+            .request(
+                gateway.peer_id(),
+                &protocol::Message::Ping(protocol::Ping { nonce: 7 }),
+            )
+            .await
+            .is_err());
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!gateway.network().transport().is_connected(&worker_id));
+
+    worker.shutdown().await;
+    gateway.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

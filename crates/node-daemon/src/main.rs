@@ -1,7 +1,7 @@
 //! `harmony` CLI binary entrypoint: initializes `tracing_subscriber`,
 //! handles `scan` / `setup` onboarding commands, and launches [`node_daemon::Orchestrator`].
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use node_daemon::cli::launch::{
     build_http_base_url, build_http_base_url_with_tls, export_credentials_file,
@@ -9,8 +9,9 @@ use node_daemon::cli::launch::{
     ONE_TIME_REVEAL_NOTICE,
 };
 use node_daemon::cli::swarm_config::{
-    detect_primary_lan_ip, ensure_cluster_secret, load_swarm_config, resolve_identity_for_port,
-    rotate_cluster_secret, SwarmJoinUri, CLUSTER_SECRET_FILENAME,
+    build_expiring_invite_uri, detect_primary_lan_ip, ensure_cluster_secret, load_swarm_config,
+    parse_invite_ttl, resolve_identity_for_port, rotate_cluster_secret, SwarmJoinUri,
+    CLUSTER_SECRET_FILENAME,
 };
 use node_daemon::cli::wizard::{detect_wizard_hardware, run_wizard_with_opts, WizardRunOpts};
 use node_daemon::cli::{CliArgs, CliCommand, Config};
@@ -50,10 +51,70 @@ fn build_standalone_join_uri(
             host: detect_primary_lan_ip().to_string(),
             port,
             token: secret.to_string(),
+            exp: None,
+            sig: None,
         }
         .format_swarm_uri()
     });
     Some((peer_id, uri))
+}
+
+fn run_invite_command(
+    cli_args: &CliArgs,
+    data_dir: &Path,
+    ttl: &str,
+    host_override: Option<&str>,
+    port_override: Option<u16>,
+) -> Result<()> {
+    let ttl_secs = parse_invite_ttl(ttl)?;
+    let (explicit_secret, _) = sanitize_secret_option(
+        cli_args
+            .cluster_secret
+            .clone()
+            .or_else(|| std::env::var("HARMONY_CLUSTER_SECRET").ok()),
+    );
+    let cluster_secret = if let Some(secret) = explicit_secret {
+        secret
+    } else if let Some(path) = cli_args.cluster_secret_file.clone().or_else(|| {
+        std::env::var("HARMONY_CLUSTER_SECRET_FILE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    }) {
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading cluster secret file {}", path.display()))?;
+        let trimmed = raw.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("cluster secret file {} is empty", path.display());
+        }
+        trimmed
+    } else if let Some(saved_secret) = load_cluster_secret_from_profile(data_dir)? {
+        saved_secret
+    } else {
+        bail!(
+            "No cluster secret found in --cluster-secret, --cluster-secret-file, or {}. Start a seed node first or pass --cluster-secret.",
+            data_dir.display()
+        );
+    };
+    let saved = load_swarm_config(data_dir).ok().flatten();
+    let port = port_override
+        .or_else(|| {
+            saved
+                .as_ref()
+                .and_then(|s| s.listen_addr.parse::<SocketAddr>().ok())
+                .map(|s| s.port())
+        })
+        .unwrap_or(7777);
+    let (_, peer_id) = resolve_identity_for_port(data_dir, port)?;
+    let host = host_override
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| detect_primary_lan_ip().to_string());
+    let uri = build_expiring_invite_uri(&peer_id, &host, port, &cluster_secret, ttl_secs)?;
+    println!("{}", uri.format_swarm_uri());
+    Ok(())
 }
 
 #[tokio::main]
@@ -233,6 +294,10 @@ async fn main() -> Result<()> {
                 let mut cfg = Config::from(cli_args);
                 apply_saved_profile_to_config(&mut cfg, &profile);
                 cfg
+            }
+            Some(CliCommand::Invite { ttl, host, port }) => {
+                run_invite_command(&cli_args, &data_dir, ttl, host.as_deref(), *port)?;
+                return Ok(());
             }
             _ => Config::from(cli_args),
         };

@@ -18,22 +18,32 @@ pub const CONFIG_TOML_FILENAME: &str = "config.toml";
 /// Filename for persisted cluster admission secret inside `<data_dir>`.
 pub const CLUSTER_SECRET_FILENAME: &str = "cluster.secret";
 
-/// Parsed components of a `swarm://<PEER_ID>@<HOST>:<PORT>?token=<HEX_SECRET>` URI.
+/// Parsed components of a `swarm://<PEER_ID>@<HOST>:<PORT>?token=<HEX_SECRET>`
+/// or time-bounded `swarm://<PEER_ID>@<HOST>:<PORT>?exp=<UNIX_SEC>&sig=<BLAKE3_HEX>` URI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwarmJoinUri {
     pub peer_id: String,
     pub host: String,
     pub port: u16,
     pub token: String,
+    pub exp: Option<u64>,
+    pub sig: Option<String>,
 }
 
 impl SwarmJoinUri {
-    /// Format as a copyable `swarm://<PEER_ID>@<HOST>:<PORT>?token=<HEX_SECRET>` URI.
+    /// Format as a copyable `swarm://` URI (`?token=...` or `?exp=...&sig=...`).
     pub fn format_swarm_uri(&self) -> String {
-        format!(
-            "swarm://{}@{}:{}?token={}",
-            self.peer_id, self.host, self.port, self.token
-        )
+        if let (Some(exp), Some(sig)) = (self.exp, self.sig.as_deref()) {
+            format!(
+                "swarm://{}@{}:{}?exp={exp}&sig={sig}",
+                self.peer_id, self.host, self.port
+            )
+        } else {
+            format!(
+                "swarm://{}@{}:{}?token={}",
+                self.peer_id, self.host, self.port, self.token
+            )
+        }
     }
 
     /// Format as a `--bootstrap-peers` target (`<PEER_ID>@<HOST>:<PORT>`).
@@ -42,7 +52,78 @@ impl SwarmJoinUri {
     }
 }
 
-/// Parse and validate a `swarm://<PEER_ID>@<HOST>:<PORT>?token=<HEX_SECRET>` join URI.
+/// Current Unix timestamp in whole seconds.
+pub fn now_unix_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Parse a human-friendly invite TTL (`15m`, `1h`, `24h`, `7d`, or integer seconds).
+pub fn parse_invite_ttl(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        bail!("invite TTL must not be empty");
+    }
+    let (digits, multiplier) = if let Some(num) = trimmed.strip_suffix('s') {
+        (num, 1u64)
+    } else if let Some(num) = trimmed.strip_suffix('m') {
+        (num, 60u64)
+    } else if let Some(num) = trimmed.strip_suffix('h') {
+        (num, 3600u64)
+    } else if let Some(num) = trimmed.strip_suffix('d') {
+        (num, 86_400u64)
+    } else {
+        (trimmed.as_str(), 1u64)
+    };
+    let count: u64 = digits.trim().parse().with_context(|| {
+        format!("invalid invite TTL '{raw}' (expected e.g. 15m, 1h, 7d, or seconds)")
+    })?;
+    if count == 0 {
+        bail!("invite TTL must be greater than zero");
+    }
+    count
+        .checked_mul(multiplier)
+        .context("invite TTL overflows u64 seconds")
+}
+
+/// Build a time-bounded signed `swarm://` invite URI without exposing the raw cluster secret.
+pub fn build_expiring_invite_uri(
+    peer_id: &str,
+    host: &str,
+    port: u16,
+    cluster_secret: &str,
+    ttl_secs: u64,
+) -> Result<SwarmJoinUri> {
+    if ttl_secs == 0 {
+        bail!("invite TTL must be greater than zero");
+    }
+    let trimmed_peer = peer_id.trim().to_ascii_lowercase();
+    if trimmed_peer.len() != 64 || !trimmed_peer.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("peer_id must be a 64-character hex digest");
+    }
+    let trimmed_secret = cluster_secret.trim();
+    if crate::orchestrator::scanner::is_placeholder_secret(trimmed_secret) {
+        bail!("cannot sign invite with an empty or placeholder cluster secret");
+    }
+    let exp = now_unix_sec()
+        .checked_add(ttl_secs)
+        .context("invite expiration timestamp overflows u64")?;
+    let secret_key = control_plane::AdmissionConfig::from_secret(trimmed_secret).secret_key;
+    let sig = control_plane::sign_swarm_invite(&secret_key, exp);
+    Ok(SwarmJoinUri {
+        peer_id: trimmed_peer,
+        host: host.trim().to_string(),
+        port,
+        token: String::new(),
+        exp: Some(exp),
+        sig: Some(sig),
+    })
+}
+
+/// Parse and validate a `swarm://<PEER_ID>@<HOST>:<PORT>?token=<HEX_SECRET>`
+/// or `swarm://<PEER_ID>@<HOST>:<PORT>?exp=<UNIX_SEC>&sig=<BLAKE3_HEX>` join URI.
 pub fn parse_swarm_uri(raw: &str) -> Result<SwarmJoinUri> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -69,19 +150,73 @@ pub fn parse_swarm_uri(raw: &str) -> Result<SwarmJoinUri> {
         .port()
         .filter(|&p| p > 0)
         .context("swarm URI is missing a valid non-zero port")?;
-    let token = parsed
-        .query_pairs()
-        .find(|(k, _)| k == "token")
-        .map(|(_, v)| v.trim().to_string())
-        .filter(|v| !crate::orchestrator::scanner::is_placeholder_secret(v))
-        .context("swarm URI is missing a valid '?token=<HEX_SECRET>'")?;
 
-    Ok(SwarmJoinUri {
-        peer_id,
-        host,
-        port,
-        token,
-    })
+    let mut token: Option<String> = None;
+    let mut exp: Option<u64> = None;
+    let mut sig: Option<String> = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "token" | "secret" => {
+                let val = v.trim().to_string();
+                if !crate::orchestrator::scanner::is_placeholder_secret(&val) {
+                    token = Some(val);
+                } else {
+                    bail!("swarm URI '?{k}=' must not be empty or a placeholder");
+                }
+            }
+            "exp" => {
+                let parsed_exp: u64 = v
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid swarm URI '?exp=' value '{v}'"))?;
+                if parsed_exp == 0 {
+                    bail!("swarm URI '?exp=' must be positive");
+                }
+                exp = Some(parsed_exp);
+            }
+            "sig" => {
+                let trimmed_sig = v.trim().to_ascii_lowercase();
+                if control_plane::parse_invite_sig_hex(&trimmed_sig).is_none() {
+                    bail!("swarm URI '?sig=' must be a 64-character hex BLAKE3 invite signature");
+                }
+                sig = Some(trimmed_sig);
+            }
+            _ => {}
+        }
+    }
+
+    match (token, exp, sig) {
+        (Some(tok), None, None) => Ok(SwarmJoinUri {
+            peer_id,
+            host,
+            port,
+            token: tok,
+            exp: None,
+            sig: None,
+        }),
+        (None, Some(exp_sec), Some(sig_hex)) => {
+            if now_unix_sec() > exp_sec {
+                bail!("swarm invite URI has expired (exp={exp_sec})");
+            }
+            Ok(SwarmJoinUri {
+                peer_id,
+                host,
+                port,
+                token: String::new(),
+                exp: Some(exp_sec),
+                sig: Some(sig_hex),
+            })
+        }
+        (Some(_), Some(_), _) | (Some(_), _, Some(_)) => {
+            bail!("swarm URI cannot combine '?token=' with '?exp='/'?sig='")
+        }
+        (None, Some(_), None) | (None, None, Some(_)) => {
+            bail!("expiring swarm invite URI requires both '?exp=' and '?sig='")
+        }
+        (None, None, None) => {
+            bail!("swarm URI is missing '?token=<HEX_SECRET>' or '?exp=<UNIX_SEC>&sig=<HEX>'")
+        }
+    }
 }
 
 /// Normalize a probed local interface IP, falling back to `127.0.0.1` when

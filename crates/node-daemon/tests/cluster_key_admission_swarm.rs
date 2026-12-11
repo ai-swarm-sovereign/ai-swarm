@@ -300,6 +300,69 @@ async fn seed_auto_generates_256_bit_key_admits_2nd_and_3rd_nodes_and_rejects_mi
         "unexpected bypass error: {bypass_err}"
     );
 
+    // 9. Expiring signed invite URI (`?exp=&sig=`) admits a temporary worker without sharing `cluster_secret`.
+    let invite_seed_dir = temp_dir("invite_seed");
+    let invite_worker_dir = temp_dir("invite_worker");
+    let invite_seed = Orchestrator::start(Config {
+        mode: NodeMode::Hybrid,
+        layers: Some((0, 16)),
+        total_layers: Some(TOTAL_LAYERS),
+        listen_addr: "127.0.0.1:0".into(),
+        data_dir: Some(invite_seed_dir.clone()),
+        probe_environment: true,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("start invite seed");
+    let invite_master_secret = invite_seed
+        .cluster_secret()
+        .expect("invite seed cluster secret")
+        .to_string();
+    let invite_seed_addr = invite_seed.local_addr().unwrap();
+    let expiring_uri = node_daemon::cli::swarm_config::build_expiring_invite_uri(
+        invite_seed.peer_id(),
+        &invite_seed_addr.ip().to_string(),
+        invite_seed_addr.port(),
+        &invite_master_secret,
+        3600,
+    )
+    .expect("build expiring invite")
+    .format_swarm_uri();
+    assert!(!expiring_uri.contains(&invite_master_secret));
+    assert!(expiring_uri.contains("?exp="));
+    assert!(expiring_uri.contains("&sig="));
+
+    let invite_args = CliArgs::try_parse_from([
+        "harmony",
+        "--data-dir",
+        invite_worker_dir.to_str().unwrap(),
+        "--listen-addr",
+        "127.0.0.1:0",
+        "--layers",
+        "auto",
+        "--total-layers",
+        "32",
+        "--join",
+        &expiring_uri,
+        "contribute",
+    ])
+    .expect("parse expiring --join args");
+    let mut invite_cfg = Config::from(invite_args);
+    invite_cfg.probe_environment = false;
+    invite_cfg.lan_discovery = false;
+    let invite_worker = Orchestrator::start(invite_cfg)
+        .await
+        .expect("worker with valid expiring invite must join");
+    assert!(invite_worker.cluster_secret().is_none());
+    assert!(invite_seed
+        .network()
+        .registry()
+        .contains(invite_worker.peer_id()));
+
+    invite_worker.shutdown().await;
+    invite_seed.shutdown().await;
+
     for dir in [
         seed_dir,
         w2_dir,
@@ -307,6 +370,8 @@ async fn seed_auto_generates_256_bit_key_admits_2nd_and_3rd_nodes_and_rejects_mi
         bad_dir,
         missing_dir,
         contrib_seed_dir,
+        invite_seed_dir,
+        invite_worker_dir,
     ] {
         let _ = std::fs::remove_dir_all(dir);
     }

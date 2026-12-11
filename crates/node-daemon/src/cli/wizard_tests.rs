@@ -125,6 +125,8 @@ fn worker_join_swarm_uri_retries_malformed_and_increments_busy_port() {
         host: "192.168.1.10".to_string(),
         port: 7777,
         token: "abcd1234secret".to_string(),
+        exp: None,
+        sig: None,
     }
     .format_swarm_uri();
 

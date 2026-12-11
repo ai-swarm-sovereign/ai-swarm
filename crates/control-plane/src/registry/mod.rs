@@ -24,7 +24,7 @@ use protocol::{
     PeerHeartbeat, PeerId, PeerRecord, PeerRegister, PublishCentroids, KV_COMPASS_BLOOM_WORDS,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 /// Shape of the model being served; drives layer auto-assignment.
@@ -146,7 +146,9 @@ pub struct PeerRegistry {
     /// Peers banned for failing an audit; they can never re-register.
     quarantined: Mutex<HashSet<PeerId>>,
     /// Optional allowlist of exact peer ids. `None` means unrestricted.
-    allowed_peers: RwLock<Option<HashSet<PeerId>>>,
+    allowed_peers: Arc<RwLock<Option<HashSet<PeerId>>>>,
+    /// Explicitly revoked peer ids rejected across TLS handshakes and routing.
+    revoked_peers: Arc<RwLock<HashSet<PeerId>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -162,7 +164,8 @@ impl PeerRegistry {
             route_selection_lock: Mutex::new(()),
             reputations: Mutex::new(HashMap::new()),
             quarantined: Mutex::new(HashSet::new()),
-            allowed_peers: RwLock::new(None),
+            allowed_peers: Arc::new(RwLock::new(None)),
+            revoked_peers: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
@@ -324,7 +327,54 @@ impl PeerRegistry {
         self.allowed_peers.read().ok().and_then(|v| v.clone())
     }
 
+    /// Shared handle to the live peer allowlist for TLS certificate verification.
+    pub fn allowed_peers_handle(&self) -> Arc<RwLock<Option<HashSet<PeerId>>>> {
+        self.allowed_peers.clone()
+    }
+
+    /// Shared handle to the live peer revocation denylist for TLS certificate verification.
+    pub fn revoked_peers_handle(&self) -> Arc<RwLock<HashSet<PeerId>>> {
+        self.revoked_peers.clone()
+    }
+
+    /// Replace the active revoked-peer denylist.
+    pub fn set_revoked_peers(&self, revoked: HashSet<PeerId>) {
+        if let Ok(mut slot) = self.revoked_peers.write() {
+            *slot = revoked;
+        }
+    }
+
+    /// Permanently add `peer_id` to the live revocation denylist and remove it from active routing.
+    /// Returns `true` if `peer_id` was newly added.
+    pub fn revoke_peer(&self, peer_id: &str) -> bool {
+        let newly_revoked = match self.revoked_peers.write() {
+            Ok(mut slot) => slot.insert(peer_id.to_string()),
+            Err(_) => false,
+        };
+        lock(&self.peers).remove(peer_id);
+        newly_revoked
+    }
+
+    /// Snapshot of all revoked peer IDs.
+    pub fn revoked_peers(&self) -> HashSet<PeerId> {
+        self.revoked_peers
+            .read()
+            .map(|slot| slot.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` if `peer_id` has been explicitly revoked (fails closed on lock poison).
+    pub fn is_revoked_peer(&self, peer_id: &str) -> bool {
+        match self.revoked_peers.read() {
+            Ok(revoked) => revoked.contains(peer_id),
+            Err(_) => true,
+        }
+    }
+
     pub fn is_allowed_peer(&self, peer_id: &str) -> bool {
+        if self.is_revoked_peer(peer_id) {
+            return false;
+        }
         match self.allowed_peers.read() {
             Ok(allowed) => allowed.as_ref().is_none_or(|set| set.contains(peer_id)),
             Err(_) => false,

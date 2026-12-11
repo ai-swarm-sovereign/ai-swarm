@@ -34,8 +34,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use thiserror::Error;
-pub use tls::load_or_create_identity_file;
 use tls::{build_identity, peer_id_of, SERVER_NAME};
+pub use tls::{load_or_create_identity_file, PeerTlsAcl};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
@@ -525,7 +525,19 @@ impl QuicTransport {
         handler: Arc<dyn RequestHandler>,
         admission_gate: Option<AdmissionGate>,
     ) -> TransportResult<Self> {
-        let identity = build_identity(&cfg)?;
+        Self::bind_with_admission_and_acl(listen, cfg, handler, admission_gate, None)
+    }
+
+    /// Bind a UDP socket with an optional pre-admission peer gate and live TLS
+    /// allowlist/revocation ACL shared with the control-plane registry.
+    pub fn bind_with_admission_and_acl(
+        listen: SocketAddr,
+        cfg: TransportConfig,
+        handler: Arc<dyn RequestHandler>,
+        admission_gate: Option<AdmissionGate>,
+        acl: Option<PeerTlsAcl>,
+    ) -> TransportResult<Self> {
+        let identity = build_identity(&cfg, acl)?;
         let bind_err = |e: std::io::Error| TransportError::Bind(e.to_string());
         let (udp, _sock_stats) = socket::bind_tuned_udp_socket(
             listen,

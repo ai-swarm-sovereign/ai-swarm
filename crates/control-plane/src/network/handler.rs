@@ -107,6 +107,7 @@ impl RequestHandler for ControlHandler {
                 }
                 let net = self.network();
                 let request_nonce = reg.admission.as_ref().map_or(0, |a| a.nonce);
+                let mut invite_exp_sec = None;
                 if let Some(net) = net.as_ref() {
                     if !net.registry.is_allowed_peer(from) {
                         net.revoke_peer_admission(from);
@@ -116,16 +117,19 @@ impl RequestHandler for ControlHandler {
                             "peer is not in the allowlist",
                         );
                     }
-                    if let Err(reason) = net.verify_registration_admission(from, &reg) {
-                        net.revoke_peer_admission(from);
-                        Self::disconnect_soon(net, from);
-                        tracing::warn!(
-                            target: "control_plane::network",
-                            peer = %super::short(from),
-                            reason = %reason,
-                            "rejected peer join — invalid or missing cluster key"
-                        );
-                        return Message::error(RpcErrorCode::Rejected, reason);
+                    match net.verify_registration_admission(from, &reg) {
+                        Ok(exp) => invite_exp_sec = exp,
+                        Err(reason) => {
+                            net.revoke_peer_admission(from);
+                            Self::disconnect_soon(net, from);
+                            tracing::warn!(
+                                target: "control_plane::network",
+                                peer = %super::short(from),
+                                reason = %reason,
+                                "rejected peer join — invalid or missing cluster key"
+                            );
+                            return Message::error(RpcErrorCode::Rejected, reason);
+                        }
                     }
                 } else if self.admission_required {
                     tracing::warn!(
@@ -145,8 +149,12 @@ impl RequestHandler for ControlHandler {
                     Ok(()) => {
                         let ack_reason = if let Some(net) = &net {
                             net.mark_peer_admitted(from);
-                            let reason =
-                                net.admission_ack_reason(net.local_peer_id(), from, request_nonce);
+                            let reason = net.admission_ack_reason(
+                                net.local_peer_id(),
+                                from,
+                                request_nonce,
+                                invite_exp_sec,
+                            );
                             // Measure RTT right away so routing never sees a stale 0 ms.
                             let (net, peer) = (net.clone(), from.clone());
                             tokio::spawn(async move {

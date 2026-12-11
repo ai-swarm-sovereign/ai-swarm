@@ -582,14 +582,17 @@ async fn allowlist_blocks_unlisted_peers() {
     });
     let seed = start_with(seed_cfg).await;
 
-    worker.connect_bootstrap(&seed_addr(&seed)).await.unwrap();
+    let connected = worker.connect_bootstrap(&seed_addr(&seed)).await;
     worker.set_local_capability(capability(
         worker.local_peer_id(),
         LayerRange { start: 0, end: 8 },
     ));
     worker.enable_local_hosting().unwrap();
-    assert!(worker.register_with_bootstrap().await.is_err());
+    if connected.is_ok() {
+        assert!(worker.register_with_bootstrap().await.is_err());
+    }
     assert!(!seed.registry().contains(worker.local_peer_id()));
+    assert!(!seed.transport().is_connected(worker.local_peer_id()));
 
     worker.shutdown().await;
     seed.shutdown().await;

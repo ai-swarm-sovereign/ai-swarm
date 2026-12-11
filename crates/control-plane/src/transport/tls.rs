@@ -1,9 +1,11 @@
 //! CA-less mutual TLS 1.3 identity setup for QUIC endpoints.
 //!
 //! Each node generates an ephemeral self-signed certificate whose SHA-256
-//! digest becomes its [`PeerId`]. [`PossessionVerifier`] skips CA chain
-//! validation while enforcing TLS 1.3 handshake signature verification so a
-//! remote peer cannot claim an identity without holding its private key.
+//! digest becomes its [`PeerId`]. [`PeerCertVerifier`] skips CA chain
+//! validation while enforcing TLS 1.3 handshake signature verification plus
+//! live allowlist / revocation checks so a remote peer cannot claim an identity
+//! without holding its private key and unauthorized/revoked peers are rejected
+//! during the TLS handshake.
 
 use super::{tls_err, TransportConfig, TransportResult};
 use protocol::PeerId;
@@ -16,7 +18,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, Serve
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 const ALPN: &[u8] = b"harmony/1";
@@ -24,21 +27,63 @@ const ALPN: &[u8] = b"harmony/1";
 pub(super) const SERVER_NAME: &str = "harmony.peer";
 const IDENTITY_FILE_MAGIC: &[u8; 16] = b"HARMONY_ID_V1\0\0\0";
 
-/// Accepts any certificate but enforces possession of the matching private key.
-#[derive(Debug)]
-struct PossessionVerifier {
-    algs: WebPkiSupportedAlgorithms,
+/// Live TLS-layer peer allowlist and revocation denylist shared with [`PeerCertVerifier`].
+#[derive(Debug, Clone, Default)]
+pub struct PeerTlsAcl {
+    /// Optional exact allowlist of permitted [`PeerId`]s (`None` allows any non-revoked peer).
+    pub allowed_peers: Arc<RwLock<Option<HashSet<PeerId>>>>,
+    /// Explicitly revoked [`PeerId`]s rejected during TLS handshakes.
+    pub revoked_peers: Arc<RwLock<HashSet<PeerId>>>,
 }
 
-impl ServerCertVerifier for PossessionVerifier {
+/// Enforces possession of the matching private key plus live allowlist and revocation state.
+#[derive(Debug)]
+struct PeerCertVerifier {
+    algs: WebPkiSupportedAlgorithms,
+    acl: PeerTlsAcl,
+}
+
+impl PeerCertVerifier {
+    fn verify_peer_acl(&self, end_entity: &CertificateDer<'_>) -> Result<(), rustls::Error> {
+        let peer_id = peer_id_from_cert(end_entity);
+        match self.acl.revoked_peers.read() {
+            Ok(revoked) => {
+                if revoked.contains(&peer_id) {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::Revoked,
+                    ));
+                }
+            }
+            Err(_) => {
+                return Err(rustls::Error::General("revoked_peers lock poisoned".into()));
+            }
+        }
+        match self.acl.allowed_peers.read() {
+            Ok(allowed) => {
+                if let Some(set) = allowed.as_ref() {
+                    if !set.contains(&peer_id) {
+                        return Err(rustls::Error::InvalidCertificate(
+                            rustls::CertificateError::ApplicationVerificationFailure,
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Err(_) => Err(rustls::Error::General("allowed_peers lock poisoned".into())),
+        }
+    }
+}
+
+impl ServerCertVerifier for PeerCertVerifier {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        self.verify_peer_acl(end_entity)?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -65,17 +110,18 @@ impl ServerCertVerifier for PossessionVerifier {
     }
 }
 
-impl ClientCertVerifier for PossessionVerifier {
+impl ClientCertVerifier for PeerCertVerifier {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &[]
     }
 
     fn verify_client_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
+        self.verify_peer_acl(end_entity)?;
         Ok(ClientCertVerified::assertion())
     }
 
@@ -251,13 +297,17 @@ fn load_or_create_identity_material(
 }
 
 /// Generate or reload a self-signed identity and configure QUIC + BBR/flow-control windows.
-pub(super) fn build_identity(cfg: &TransportConfig) -> TransportResult<Identity> {
+pub(super) fn build_identity(
+    cfg: &TransportConfig,
+    acl: Option<PeerTlsAcl>,
+) -> TransportResult<Identity> {
     let (cert, key) = load_or_create_identity_material(cfg)?;
     let peer_id = peer_id_from_cert(&cert);
 
     let provider: Arc<CryptoProvider> = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = Arc::new(PossessionVerifier {
+    let verifier = Arc::new(PeerCertVerifier {
         algs: provider.signature_verification_algorithms,
+        acl: acl.unwrap_or_default(),
     });
 
     let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
@@ -267,6 +317,8 @@ pub(super) fn build_identity(cfg: &TransportConfig) -> TransportResult<Identity>
         .with_single_cert(vec![cert.clone()], key.clone_key())
         .map_err(tls_err)?;
     server_tls.alpn_protocols = vec![ALPN.to_vec()];
+    server_tls.send_tls13_tickets = 0;
+    server_tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
 
     let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -276,6 +328,7 @@ pub(super) fn build_identity(cfg: &TransportConfig) -> TransportResult<Identity>
         .with_client_auth_cert(vec![cert], key)
         .map_err(tls_err)?;
     client_tls.alpn_protocols = vec![ALPN.to_vec()];
+    client_tls.resumption = rustls::client::Resumption::disabled();
 
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(

@@ -27,6 +27,8 @@ fn swarm_uri_round_trips_and_rejects_malformed_inputs() {
         host: "192.168.1.42".to_string(),
         port: 7777,
         token: "deadbeef01234567".to_string(),
+        exp: None,
+        sig: None,
     };
     let encoded = uri.format_swarm_uri();
     assert_eq!(
@@ -40,6 +42,10 @@ fn swarm_uri_round_trips_and_rejects_malformed_inputs() {
         format!("{peer_id}@192.168.1.42:7777")
     );
 
+    // Legacy ?secret= query parameter remains supported.
+    let legacy_secret_uri = format!("swarm://{peer_id}@192.168.1.42:7777?secret=deadbeef01234567");
+    assert_eq!(parse_swarm_uri(&legacy_secret_uri).unwrap(), uri);
+
     for bad in [
         "",
         "http://abc@127.0.0.1:7777?token=123",
@@ -48,9 +54,55 @@ fn swarm_uri_round_trips_and_rejects_malformed_inputs() {
         &format!("swarm://{peer_id}@127.0.0.1:7777"),
         &format!("swarm://{peer_id}@127.0.0.1:7777?token="),
         "swarm://shortpeer@127.0.0.1:7777?token=123",
+        &format!("swarm://{peer_id}@127.0.0.1:7777?exp=9999999999"),
+        &format!("swarm://{peer_id}@127.0.0.1:7777?sig={}", "b".repeat(64)),
+        &format!(
+            "swarm://{peer_id}@127.0.0.1:7777?token=abc&exp=9999999999&sig={}",
+            "b".repeat(64)
+        ),
     ] {
         assert!(parse_swarm_uri(bad).is_err(), "expected err for {bad}");
     }
+}
+
+#[test]
+fn invite_ttl_and_expiring_swarm_uri_round_trip_and_reject_expired() {
+    assert_eq!(parse_invite_ttl("30s").unwrap(), 30);
+    assert_eq!(parse_invite_ttl("15m").unwrap(), 900);
+    assert_eq!(parse_invite_ttl("1h").unwrap(), 3600);
+    assert_eq!(parse_invite_ttl("2d").unwrap(), 172_800);
+    assert_eq!(parse_invite_ttl("120").unwrap(), 120);
+    for bad_ttl in ["", "0", "0h", "-5m", "1w", "abc"] {
+        assert!(
+            parse_invite_ttl(bad_ttl).is_err(),
+            "expected err for {bad_ttl}"
+        );
+    }
+
+    let peer_id = "d".repeat(64);
+    let invite = build_expiring_invite_uri(
+        &peer_id,
+        "192.168.1.99",
+        7777,
+        "cluster-secret-256-bit-material",
+        3600,
+    )
+    .unwrap();
+    assert!(invite.token.is_empty());
+    let exp = invite.exp.expect("exp set");
+    let sig = invite.sig.as_deref().expect("sig set");
+    assert_eq!(sig.len(), 64);
+
+    let encoded = invite.format_swarm_uri();
+    assert!(encoded.contains(&format!("?exp={exp}&sig={sig}")));
+    assert!(!encoded.contains("cluster-secret-256-bit-material"));
+
+    let decoded = parse_swarm_uri(&encoded).unwrap();
+    assert_eq!(decoded, invite);
+
+    let expired_uri = format!("swarm://{peer_id}@192.168.1.99:7777?exp=1000&sig={sig}");
+    let expired_err = parse_swarm_uri(&expired_uri).unwrap_err();
+    assert!(expired_err.to_string().contains("expired"), "{expired_err}");
 }
 
 #[test]

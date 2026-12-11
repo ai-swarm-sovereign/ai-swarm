@@ -988,3 +988,42 @@ fn trusted_proxies_and_cors_allow_origins_parse_from_cli_and_env() {
         vec!["https://ui.example.com".to_string()]
     );
 }
+
+#[test]
+fn invite_subcommand_and_expiring_join_uri_parse_cleanly() {
+    let _env = EnvGuard::acquire();
+    let invite = parse(&[
+        "invite", "--ttl", "1h", "--host", "10.0.0.5", "--port", "7779",
+    ])
+    .unwrap();
+    assert!(!invite.is_bare_invocation());
+    match invite.command {
+        Some(CliCommand::Invite { ttl, host, port }) => {
+            assert_eq!(ttl, "1h");
+            assert_eq!(host.as_deref(), Some("10.0.0.5"));
+            assert_eq!(port, Some(7779));
+        }
+        other => panic!("expected Invite command, got {other:?}"),
+    }
+
+    let peer = "e".repeat(64);
+    let invite_uri = crate::cli::swarm_config::build_expiring_invite_uri(
+        &peer,
+        "10.0.0.5",
+        7779,
+        "master-secret-value",
+        3600,
+    )
+    .unwrap();
+    let joined_cfg: Config = parse(&["--join", &invite_uri.format_swarm_uri(), "contribute"])
+        .unwrap()
+        .into();
+    assert_eq!(joined_cfg.join_uri_parse_error, None);
+    assert_eq!(joined_cfg.cluster_secret, None);
+    assert_eq!(joined_cfg.invite_exp_sec, invite_uri.exp);
+    assert_eq!(joined_cfg.invite_sig, invite_uri.sig);
+    assert_eq!(
+        joined_cfg.bootstrap_peers,
+        vec![format!("{peer}@10.0.0.5:7779")]
+    );
+}
