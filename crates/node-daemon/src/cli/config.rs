@@ -59,6 +59,14 @@ pub struct Config {
     pub rag_max_context_tokens: usize,
     /// True when `--rag-max-context-tokens` was explicitly supplied on the CLI.
     pub rag_max_context_tokens_explicit: bool,
+    /// Allow remote QUIC peers to mutate the local RAG store (`RagIngestRequest` / `RagDocDeleteRequest`).
+    pub allow_remote_rag_write: bool,
+    /// Suppress LSH centroid/Bloom publication and reject unlisted remote QUIC RAG reads.
+    pub rag_private: bool,
+    /// True when `--rag-private` or `HARMONY_RAG_PRIVATE` was explicitly set.
+    pub rag_private_explicit: bool,
+    /// Explicit peer IDs permitted to query/list (and write if `--allow-remote-rag-write`) RAG over QUIC.
+    pub rag_allowed_peers: Vec<String>,
     pub embedding_model: Option<String>,
     pub draft_model: Option<String>,
     pub tokenizer_path: Option<PathBuf>,
@@ -148,6 +156,29 @@ pub struct Config {
     /// Probe GPUs and localhost runtimes at startup. Always true from the
     /// CLI; tests switch it off to stay hermetic.
     pub probe_environment: bool,
+}
+
+pub(crate) fn env_optional_bool(name: &str) -> Option<bool> {
+    let v = std::env::var(name).ok()?;
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn env_flag_is_true(name: &str) -> bool {
@@ -250,6 +281,10 @@ impl Default for Config {
             rag_rerank_top_k: 5,
             rag_max_context_tokens: 1500,
             rag_max_context_tokens_explicit: false,
+            allow_remote_rag_write: false,
+            rag_private: false,
+            rag_private_explicit: false,
+            rag_allowed_peers: Vec::new(),
             embedding_model: None,
             draft_model: None,
             tokenizer_path: None,
@@ -388,6 +423,30 @@ impl From<CliArgs> for Config {
                 Some(v) => (v, true),
                 None => (1500, false),
             };
+        let allow_remote_rag_write =
+            a.allow_remote_rag_write || env_flag_is_true("HARMONY_ALLOW_REMOTE_RAG_WRITE");
+        let explicit_rag_private = a
+            .rag_private
+            .or_else(|| env_optional_bool("HARMONY_RAG_PRIVATE"));
+        let is_gateway_only_local_corpus = serve_http && a.knowledge_dir.is_none();
+        let (rag_private, rag_private_explicit) = match explicit_rag_private {
+            Some(v) => (v, true),
+            None => (air_gapped || is_gateway_only_local_corpus, false),
+        };
+        let rag_allowed_peers = if !a.rag_allowed_peers.is_empty() {
+            a.rag_allowed_peers
+        } else {
+            std::env::var("HARMONY_RAG_ALLOWED_PEERS")
+                .ok()
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let (wire_dtype, wire_dtype_explicit) = if let Some(arg) = a.wire_dtype {
             (WireDType::from(arg), true)
         } else if let Some(env_wd) = std::env::var("HARMONY_WIRE_DTYPE")
@@ -512,6 +571,10 @@ impl From<CliArgs> for Config {
             rag_rerank_top_k: a.rag_rerank_top_k,
             rag_max_context_tokens,
             rag_max_context_tokens_explicit,
+            allow_remote_rag_write,
+            rag_private,
+            rag_private_explicit,
+            rag_allowed_peers,
             embedding_model: a.embedding_model,
             draft_model: a.draft_model,
             tokenizer_path: a.tokenizer_path,

@@ -19,6 +19,9 @@ const TRACKED_ENV_VARS: &[&str] = &[
     "HARMONY_HF_REVISION",
     "HARMONY_ALLOW_MODEL_SYMLINKS",
     "HARMONY_REQUIRE_MODEL_CHECKSUMS",
+    "HARMONY_ALLOW_REMOTE_RAG_WRITE",
+    "HARMONY_RAG_PRIVATE",
+    "HARMONY_RAG_ALLOWED_PEERS",
     "AI_SWARM_API_KEY",
     "AI_SWARM_CLUSTER_SECRET",
 ];
@@ -1124,4 +1127,75 @@ fn model_security_and_hf_revision_flags_parse_from_cli_and_env() {
     assert_eq!(env_cfg.hf_revision.as_deref(), Some(sha));
     assert!(env_cfg.allow_model_symlinks);
     assert!(env_cfg.require_model_checksums);
+}
+
+#[test]
+fn rag_access_control_flags_and_defaults_parse_correctly() {
+    let _env = EnvGuard::acquire();
+
+    // Federated default: writes denied, read privacy false.
+    let federated: Config = parse(&["--knowledge-dir", "./notes"]).unwrap().into();
+    assert!(!federated.allow_remote_rag_write);
+    assert!(!federated.rag_private);
+    assert!(!federated.rag_private_explicit);
+    assert!(federated.rag_allowed_peers.is_empty());
+
+    // Gateway-only local corpus (`serve` without `--knowledge-dir`): rag_private defaults to true.
+    let gw_only: Config = parse(&["serve"]).unwrap().into();
+    assert!(!gw_only.allow_remote_rag_write);
+    assert!(gw_only.rag_private);
+    assert!(!gw_only.rag_private_explicit);
+
+    // Gateway with explicit `--knowledge-dir`: federated by default unless `--rag-private` or `--air-gapped`.
+    let gw_fed: Config = parse(&["--knowledge-dir", "./notes", "serve"])
+        .unwrap()
+        .into();
+    assert!(!gw_fed.rag_private);
+
+    // Air-gapped mode defaults rag_private to true even with `--knowledge-dir`.
+    let air_fed: Config = parse(&["--air-gapped", "--knowledge-dir", "./notes"])
+        .unwrap()
+        .into();
+    assert!(air_fed.rag_private);
+    assert!(!air_fed.rag_private_explicit);
+
+    // Explicit `--rag-private` and `--rag-private=false` work across subcommand orderings.
+    let explicit_priv: Config = parse(&["--rag-private", "--knowledge-dir", "./notes", "serve"])
+        .unwrap()
+        .into();
+    assert!(explicit_priv.rag_private);
+    assert!(explicit_priv.rag_private_explicit);
+
+    let explicit_pub: Config = parse(&[
+        "serve",
+        "--rag-private=false",
+        "--allow-remote-rag-write",
+        "--rag-allowed-peers",
+        "peer-a,peer-b",
+    ])
+    .unwrap()
+    .into();
+    assert!(!explicit_pub.rag_private);
+    assert!(explicit_pub.rag_private_explicit);
+    assert!(explicit_pub.allow_remote_rag_write);
+    assert_eq!(
+        explicit_pub.rag_allowed_peers,
+        vec!["peer-a".to_string(), "peer-b".to_string()]
+    );
+
+    // Env fallbacks.
+    std::env::set_var("HARMONY_ALLOW_REMOTE_RAG_WRITE", "1");
+    std::env::set_var("HARMONY_RAG_PRIVATE", "true");
+    std::env::set_var("HARMONY_RAG_ALLOWED_PEERS", "p1, p2");
+    let from_env: Config = parse(&["--knowledge-dir", "./notes"]).unwrap().into();
+    std::env::remove_var("HARMONY_ALLOW_REMOTE_RAG_WRITE");
+    std::env::remove_var("HARMONY_RAG_PRIVATE");
+    std::env::remove_var("HARMONY_RAG_ALLOWED_PEERS");
+    assert!(from_env.allow_remote_rag_write);
+    assert!(from_env.rag_private);
+    assert!(from_env.rag_private_explicit);
+    assert_eq!(
+        from_env.rag_allowed_peers,
+        vec!["p1".to_string(), "p2".to_string()]
+    );
 }

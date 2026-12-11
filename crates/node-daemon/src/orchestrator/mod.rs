@@ -196,6 +196,14 @@ fn validate(config: &Config) -> Result<()> {
     Ok(())
 }
 
+fn resolve_rag_privacy_defaults(config: &mut Config) {
+    if !config.rag_private_explicit
+        && (config.air_gapped || (config.serve_http && config.knowledge_dir.is_none()))
+    {
+        config.rag_private = true;
+    }
+}
+
 impl Orchestrator {
     /// Profile the machine, ingest knowledge, build the configured engine,
     /// and join the swarm.
@@ -205,6 +213,7 @@ impl Orchestrator {
             config.trusted_providers =
                 crate::cli::config::sanitize_air_gapped_providers(&config.trusted_providers);
         }
+        resolve_rag_privacy_defaults(&mut config);
         validate(&config)?;
         if config.probe_environment || config.data_dir.is_some() {
             if let Some(profile_path) = crate::onboarding::inherit_saved_profile(&mut config)? {
@@ -402,11 +411,12 @@ impl Orchestrator {
     /// Like [`Self::start_with_engine`], also serving RLM sub-queries with
     /// `answerer`.
     pub async fn start_with_answerer(
-        config: Config,
+        mut config: Config,
         engine: Box<dyn InferenceEngine>,
         kind: EngineKind,
         answerer: Option<Arc<dyn QueryAnswerer>>,
     ) -> Result<Self> {
+        resolve_rag_privacy_defaults(&mut config);
         validate(&config)?;
         let (profile, pledge) = Self::detect_environment(&config).await;
         let embedder = rag::build_embedder(&config).await?;
@@ -528,7 +538,10 @@ impl Orchestrator {
         )
         .with_adapter_store(adapter_store)
         .with_kv_quant_mode(resolved_kv_mode)
-        .with_wire_dtype(config.effective_wire_dtype());
+        .with_wire_dtype(config.effective_wire_dtype())
+        .with_allow_remote_rag_write(config.allow_remote_rag_write)
+        .with_rag_private(config.rag_private)
+        .with_rag_allowed_peers(config.rag_allowed_peers.iter().map(String::as_str));
         if total_layers > 0 {
             handler = handler.with_total_layers(total_layers);
         }
@@ -651,7 +664,9 @@ impl Orchestrator {
             role: node_role(
                 config.mode,
                 kind,
-                config.knowledge_dir.is_some() || knowledge.as_ref().is_some_and(|k| !k.is_empty()),
+                !config.rag_private
+                    && (config.knowledge_dir.is_some()
+                        || knowledge.as_ref().is_some_and(|k| !k.is_empty())),
             ),
             lan_discovery: config.lan_discovery && !config.air_gapped,
             lan_discovery_port: 7778,
@@ -1035,6 +1050,7 @@ impl Orchestrator {
             self.config.contributor_priority,
         )
         .with_air_gapped(self.config.air_gapped)
+        .with_rag_private(self.config.rag_private)
         .with_onboarding_options(
             scanner::resolve_data_dir(self.config.data_dir.as_deref()),
             self.config.trusted_providers.clone(),

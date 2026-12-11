@@ -537,6 +537,12 @@ pub fn build_runtime_config(saved: &SavedSwarmConfig, base_args: &CliArgs) -> Re
         cfg.lan_discovery = false;
         cfg.trusted_providers =
             crate::cli::config::sanitize_air_gapped_providers(&cfg.trusted_providers);
+        if !cfg.rag_private_explicit {
+            cfg.rag_private = true;
+        }
+    }
+    if cfg.serve_http && cfg.knowledge_dir.is_none() && !cfg.rag_private_explicit {
+        cfg.rag_private = true;
     }
     Ok(cfg)
 }

@@ -23,6 +23,7 @@ use protocol::{
     RagQueryResponse, RpcErrorCode, SequenceOffset, SessionId, SubQueryRequest, SubQueryResponse,
     TensorPayload, VerifyBatchRequest, VerifyBatchResponse, WireDType,
 };
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -109,6 +110,29 @@ pub struct NodeHandler {
     supports_native_wire_dtypes: bool,
     /// Default wire activation dtype when `ForwardRequest.wire_dtype` is unset.
     default_wire_dtype: WireDType,
+    /// Whether remote QUIC peers may mutate this node's RAG store (`--allow-remote-rag-write`).
+    allow_remote_rag_write: bool,
+    /// Whether this node's RAG corpus is private (`--rag-private`).
+    rag_private: bool,
+    /// Explicit peer IDs allowed to access this node's RAG store over QUIC (`--rag-allowed-peers`).
+    rag_allowed_peers: HashSet<String>,
+}
+
+fn normalize_rag_peer_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.len() == 64 && stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(stripped.to_ascii_lowercase())
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 impl NodeHandler {
@@ -143,6 +167,9 @@ impl NodeHandler {
             kv_quant_mode: protocol::KvQuantMode::Auto,
             supports_native_wire_dtypes,
             default_wire_dtype: WireDType::F16,
+            allow_remote_rag_write: false,
+            rag_private: false,
+            rag_allowed_peers: HashSet::new(),
         }
     }
 
@@ -239,6 +266,39 @@ impl NodeHandler {
     pub fn with_embedder(mut self, embedder: Arc<dyn EmbeddingProvider>) -> Self {
         self.embedder = Some(embedder);
         self
+    }
+
+    /// Allow or deny remote QUIC `RagIngestRequest` and `RagDocDeleteRequest` mutations.
+    pub fn with_allow_remote_rag_write(mut self, allow: bool) -> Self {
+        self.allow_remote_rag_write = allow;
+        self
+    }
+
+    /// Enable or disable private RAG read isolation (`--rag-private`).
+    pub fn with_rag_private(mut self, private: bool) -> Self {
+        self.rag_private = private;
+        self
+    }
+
+    /// Restrict remote QUIC RAG access to the specified peer IDs (`--rag-allowed-peers`).
+    pub fn with_rag_allowed_peers<I, S>(mut self, peers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.rag_allowed_peers = peers
+            .into_iter()
+            .filter_map(|p| normalize_rag_peer_id(p.as_ref()))
+            .collect();
+        self
+    }
+
+    fn is_rag_peer_allowed(&self, from: &str) -> bool {
+        let normalized = normalize_rag_peer_id(from).unwrap_or_else(|| from.to_string());
+        if self.rag_private {
+            return self.rag_allowed_peers.contains(&normalized);
+        }
+        self.rag_allowed_peers.is_empty() || self.rag_allowed_peers.contains(&normalized)
     }
 
     pub fn stats(&self) -> Arc<HandlerStats> {
@@ -930,7 +990,20 @@ impl NodeHandler {
     /// Answer a federated-RAG query from the local index. The query embedding
     /// is untrusted input: it is dimension- and finiteness-checked by the
     /// store, `top_k` is capped there, and the scan runs off the async runtime.
-    async fn rag_query(&self, req: RagQueryRequest) -> Message {
+    async fn rag_query(&self, from: &PeerId, req: RagQueryRequest) -> Message {
+        if !self.is_rag_peer_allowed(from) {
+            tracing::warn!(
+                target: "harmony::security_audit",
+                event = "rag_query_rejected",
+                peer = %short(from),
+                rag_private = self.rag_private,
+                "rejected remote QUIC RagQueryRequest — peer is not authorized for RAG reads"
+            );
+            return Message::error(
+                RpcErrorCode::Rejected,
+                "remote RAG query rejected: corpus is private or peer is not in --rag-allowed-peers",
+            );
+        }
         let Some(knowledge) = &self.knowledge else {
             return Message::error(RpcErrorCode::Unsupported, "this node holds no knowledge");
         };
@@ -963,7 +1036,20 @@ impl NodeHandler {
         }
     }
 
-    async fn rag_ingest(&self, req: RagIngestRequest) -> Message {
+    async fn rag_ingest(&self, from: &PeerId, req: RagIngestRequest) -> Message {
+        if !self.allow_remote_rag_write || !self.is_rag_peer_allowed(from) {
+            tracing::warn!(
+                target: "harmony::security_audit",
+                event = "rag_ingest_rejected",
+                peer = %short(from),
+                allow_remote_rag_write = self.allow_remote_rag_write,
+                "rejected remote QUIC RagIngestRequest"
+            );
+            return Message::error(
+                RpcErrorCode::Rejected,
+                "remote RAG ingest rejected: pass --allow-remote-rag-write (and authorize peer in --rag-allowed-peers if restricted)",
+            );
+        }
         const MAX_WIRE_DOC_BYTES: usize = 16 * 1024 * 1024;
         let (Some(knowledge), Some(embedder), Some(net)) =
             (&self.knowledge, &self.embedder, self.network())
@@ -1009,7 +1095,20 @@ impl NodeHandler {
         }
     }
 
-    async fn rag_doc_list(&self, req: RagDocListRequest) -> Message {
+    async fn rag_doc_list(&self, from: &PeerId, req: RagDocListRequest) -> Message {
+        if !self.is_rag_peer_allowed(from) {
+            tracing::warn!(
+                target: "harmony::security_audit",
+                event = "rag_doc_list_rejected",
+                peer = %short(from),
+                rag_private = self.rag_private,
+                "rejected remote QUIC RagDocListRequest — peer is not authorized for RAG reads"
+            );
+            return Message::error(
+                RpcErrorCode::Rejected,
+                "remote RAG document list rejected: corpus is private or peer is not in --rag-allowed-peers",
+            );
+        }
         let Some(knowledge) = &self.knowledge else {
             return Message::RagDocListResponse(RagDocListResponse {
                 documents: Vec::new(),
@@ -1021,7 +1120,20 @@ impl NodeHandler {
         }
     }
 
-    async fn rag_doc_delete(&self, req: RagDocDeleteRequest) -> Message {
+    async fn rag_doc_delete(&self, from: &PeerId, req: RagDocDeleteRequest) -> Message {
+        if !self.allow_remote_rag_write || !self.is_rag_peer_allowed(from) {
+            tracing::warn!(
+                target: "harmony::security_audit",
+                event = "rag_doc_delete_rejected",
+                peer = %short(from),
+                allow_remote_rag_write = self.allow_remote_rag_write,
+                "rejected remote QUIC RagDocDeleteRequest"
+            );
+            return Message::error(
+                RpcErrorCode::Rejected,
+                "remote RAG document deletion rejected: pass --allow-remote-rag-write (and authorize peer in --rag-allowed-peers if restricted)",
+            );
+        }
         let (Some(knowledge), Some(net)) = (&self.knowledge, self.network()) else {
             return Message::RagDocDeleteResponse(RagDocDeleteResponse {
                 deleted: false,
@@ -1155,10 +1267,10 @@ impl RequestHandler for NodeHandler {
             Message::DiscoCommitRequest(r) => {
                 crate::disco_settlement::handle_disco_commit(self, r).await
             }
-            Message::RagQueryRequest(r) => self.rag_query(r).await,
-            Message::RagIngestRequest(r) => self.rag_ingest(r).await,
-            Message::RagDocListRequest(r) => self.rag_doc_list(r).await,
-            Message::RagDocDeleteRequest(r) => self.rag_doc_delete(r).await,
+            Message::RagQueryRequest(r) => self.rag_query(from, r).await,
+            Message::RagIngestRequest(r) => self.rag_ingest(from, r).await,
+            Message::RagDocListRequest(r) => self.rag_doc_list(from, r).await,
+            Message::RagDocDeleteRequest(r) => self.rag_doc_delete(from, r).await,
             Message::SubQueryRequest(r) => self.sub_query(r).await,
             Message::CancelSessionRequest(r) => self.cancel_session(r).await,
             Message::ExportKvSnapshotRequest(r) => self.export_kv_snapshot(r).await,

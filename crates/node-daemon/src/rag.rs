@@ -87,6 +87,7 @@ pub struct KnowledgeState {
     embedder_id: String,
     index_path: Option<PathBuf>,
     enricher: Option<Arc<dyn ChunkEnricher>>,
+    private_corpus: bool,
 }
 
 impl KnowledgeState {
@@ -96,7 +97,15 @@ impl KnowledgeState {
             store: RwLock::new(store),
             index_path: None,
             enricher: None,
+            private_corpus: false,
         }
+    }
+
+    /// Configure whether this local corpus is private (`--rag-private`), suppressing
+    /// `PublishCentroids` / lexical Bloom publication to the swarm on runtime mutations.
+    pub fn with_private_corpus(mut self, private: bool) -> Self {
+        self.private_corpus = private;
+        self
     }
 
     /// Configure optional `.harmony/index.bin` persistence path for background Stage-2 saves.
@@ -259,12 +268,14 @@ impl KnowledgeState {
         .await
         .context("stage-1 lexical ingest task failed")??;
 
-        net.set_local_knowledge(Some(stage1_advert));
-        if !net.mesh_peers().is_empty() {
-            let net_pub = net.clone();
-            tokio::spawn(async move {
-                let _ = net_pub.publish_knowledge().await;
-            });
+        if !self.private_corpus {
+            net.set_local_knowledge(Some(stage1_advert));
+            if !net.mesh_peers().is_empty() {
+                let net_pub = net.clone();
+                tokio::spawn(async move {
+                    let _ = net_pub.publish_knowledge().await;
+                });
+            }
         }
 
         if !outcome.deduplicated && !outcome.pending_embed_chunks.is_empty() {
@@ -306,9 +317,11 @@ impl KnowledgeState {
 
                 match backfill_res {
                     Ok(Ok(Some(advert))) => {
-                        net.set_local_knowledge(Some(advert));
-                        if !net.mesh_peers().is_empty() {
-                            let _ = net.publish_knowledge().await;
+                        if !this.private_corpus {
+                            net.set_local_knowledge(Some(advert));
+                            if !net.mesh_peers().is_empty() {
+                                let _ = net.publish_knowledge().await;
+                            }
                         }
                     }
                     Ok(Ok(None)) => {}
@@ -362,7 +375,7 @@ impl KnowledgeState {
         .await
         .context("delete document task failed")??;
 
-        if outcome.deleted {
+        if outcome.deleted && !self.private_corpus {
             net.set_local_knowledge(Some(advert));
             if !net.mesh_peers().is_empty() {
                 let _ = net.publish_knowledge().await;

@@ -495,3 +495,242 @@ When ERR_QUIC_0x9F4A appears on a pooled stream, close the stale handle and open
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[tokio::test]
+async fn rag_private_suppresses_centroids_and_enforces_quic_acl_while_blocking_remote_writes() {
+    use knowledge_plane::compress_payload_zstd;
+    use protocol::{
+        Message, RagDocDeleteRequest, RagDocListRequest, RagIngestRequest, RagQueryRequest,
+        RpcErrorCode, SessionId,
+    };
+
+    let mut seed_cfg = node_config(NodeMode::SwarmNode);
+    seed_cfg.layers = Some((0, 32));
+    let seed = Orchestrator::start(seed_cfg).await.expect("seed");
+
+    // Allowed querier joins seed first so we know its PeerId for `--rag-allowed-peers`.
+    let mut allowed_cfg = node_config(NodeMode::Client);
+    allowed_cfg.bootstrap_peers = vec![pinned(&seed)];
+    let allowed_querier = Orchestrator::start(allowed_cfg)
+        .await
+        .expect("allowed querier");
+
+    let mut rogue_cfg = node_config(NodeMode::Client);
+    rogue_cfg.bootstrap_peers = vec![pinned(&seed)];
+    let rogue_peer = Orchestrator::start(rogue_cfg).await.expect("rogue peer");
+
+    // Private RAG node: `--rag-private` with `--rag-allowed-peers <allowed_querier>`.
+    let priv_dir = knowledge_dir("private", "secret.md", QUIC_NOTES);
+    let mut priv_cfg = node_config(NodeMode::Client);
+    priv_cfg.bootstrap_peers = vec![pinned(&seed)];
+    priv_cfg.knowledge_dir = Some(priv_dir.clone());
+    priv_cfg.rag_private = true;
+    priv_cfg.rag_private_explicit = true;
+    priv_cfg.rag_allowed_peers = vec![allowed_querier.peer_id().clone()];
+    let private_node = Orchestrator::start(priv_cfg).await.expect("private node");
+
+    wait_until("rogue and allowed peers connect to seed", || {
+        seed.network().registry().registered().len() >= 3
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // 1. `--rag-private` must NOT publish LSH centroids or Bloom filters.
+    let embedder_id = allowed_querier.embedder_id();
+    assert!(allowed_querier
+        .network()
+        .knowledge_peers(&embedder_id)
+        .is_empty());
+    assert!(rogue_peer
+        .network()
+        .knowledge_peers(&embedder_id)
+        .is_empty());
+
+    let priv_spec = pinned(&private_node);
+    rogue_peer
+        .network()
+        .connect_bootstrap(&priv_spec)
+        .await
+        .expect("rogue connects to private node");
+    allowed_querier
+        .network()
+        .connect_bootstrap(&priv_spec)
+        .await
+        .expect("allowed connects to private node");
+
+    // 2. Rogue peer is rejected on Query, DocList, Ingest, and DocDelete.
+    let query_msg = Message::RagQueryRequest(RagQueryRequest {
+        session_id: SessionId(42),
+        embedder_id: embedder_id.clone(),
+        query_embedding: vec![0.1; HASH_EMBEDDING_DIM],
+        lsh_keys: vec![0],
+        top_k: 2,
+        query_text: Some("failover".into()),
+        document_ids: Vec::new(),
+    });
+    let list_msg = Message::RagDocListRequest(RagDocListRequest { tag_filter: None });
+    let (compressed, uncompressed_len) = compress_payload_zstd(b"poisoned doc").unwrap();
+    let ingest_msg = Message::RagIngestRequest(RagIngestRequest {
+        filename: "poison.md".into(),
+        compressed_body: bytes::Bytes::from(compressed),
+        uncompressed_len,
+        tags: vec![],
+        timestamp_ms: 1_700_000_000_000,
+    });
+    let del_msg = Message::RagDocDeleteRequest(RagDocDeleteRequest {
+        document_id: "any-id".into(),
+        tag: None,
+    });
+
+    for (label, msg) in [
+        ("query", &query_msg),
+        ("list", &list_msg),
+        ("ingest", &ingest_msg),
+        ("delete", &del_msg),
+    ] {
+        let res = rogue_peer
+            .network()
+            .transport()
+            .request(private_node.peer_id(), msg)
+            .await;
+        assert!(
+            matches!(
+                res,
+                Err(control_plane::TransportError::Remote {
+                    code: RpcErrorCode::Rejected,
+                    ..
+                })
+            ),
+            "expected Rejected for rogue {label}, got {res:?}"
+        );
+    }
+
+    // Even an allowed-read peer is rejected for writes without `--allow-remote-rag-write`.
+    for (label, msg) in [("ingest", &ingest_msg), ("delete", &del_msg)] {
+        let res = allowed_querier
+            .network()
+            .transport()
+            .request(private_node.peer_id(), msg)
+            .await;
+        assert!(
+            matches!(
+                res,
+                Err(control_plane::TransportError::Remote {
+                    code: RpcErrorCode::Rejected,
+                    ..
+                })
+            ),
+            "expected Rejected for allowed-read peer {label}, got {res:?}"
+        );
+    }
+
+    // 3. Allowed peer can read (`RagQueryRequest` + `RagDocListRequest`) over QUIC.
+    let ok_q = allowed_querier
+        .network()
+        .transport()
+        .request(private_node.peer_id(), &query_msg)
+        .await
+        .expect("allowed RagQueryRequest");
+    assert!(matches!(ok_q, Message::RagQueryResponse(r) if !r.chunks.is_empty()));
+
+    let ok_l = allowed_querier
+        .network()
+        .transport()
+        .request(private_node.peer_id(), &list_msg)
+        .await
+        .expect("allowed RagDocListRequest");
+    assert!(matches!(ok_l, Message::RagDocListResponse(_)));
+
+    private_node.shutdown().await;
+    rogue_peer.shutdown().await;
+    allowed_querier.shutdown().await;
+    seed.shutdown().await;
+    let _ = std::fs::remove_dir_all(priv_dir);
+}
+
+#[tokio::test]
+async fn gateway_local_corpus_defaults_to_private_and_does_not_publish_centroids() {
+    use node_daemon::http_api::spawn_http_api;
+    use protocol::{Message, RagDocListRequest, RagQueryRequest, RpcErrorCode, SessionId};
+    use std::net::TcpListener;
+    use tokio::sync::watch;
+
+    let mut worker_cfg = node_config(NodeMode::SwarmNode);
+    worker_cfg.layers = Some((0, 32));
+    let worker = Orchestrator::start(worker_cfg).await.expect("worker");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let http_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let mut gw_cfg = node_config(NodeMode::Client);
+    gw_cfg.serve_http = true;
+    gw_cfg.http_listen_addr = http_addr.to_string();
+    gw_cfg.bootstrap_peers = vec![pinned(&worker)];
+    let gw = Orchestrator::start(gw_cfg).await.expect("gateway");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server = spawn_http_api(gw.http_api_state(), http_addr, shutdown_rx);
+    let http = reqwest::Client::new();
+    let base_url = format!("http://{http_addr}");
+    for _ in 0..40 {
+        if http.get(format!("{base_url}/readyz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Upload a confidential document via HTTP `/v1/rag/documents`.
+    let resp = http
+        .post(format!("{base_url}/v1/rag/documents"))
+        .json(&serde_json::json!({
+            "filename": "confidential.md",
+            "content": "Internal M&A roadmap for Project Orion."
+        }))
+        .send()
+        .await
+        .expect("upload confidential doc");
+    assert_eq!(resp.status().as_u16(), 200);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Worker must NOT see published centroids from the gateway's private corpus.
+    let embedder_id = gw.embedder_id();
+    assert!(
+        worker.network().knowledge_peers(&embedder_id).is_empty(),
+        "gateway-only local corpus must default to rag_private and not publish centroids"
+    );
+
+    // Worker attempting direct QUIC RagQueryRequest / RagDocListRequest against gateway is rejected.
+    let q = Message::RagQueryRequest(RagQueryRequest {
+        session_id: SessionId(77),
+        embedder_id,
+        query_embedding: vec![0.1; HASH_EMBEDDING_DIM],
+        lsh_keys: vec![0],
+        top_k: 3,
+        query_text: Some("Project Orion".into()),
+        document_ids: Vec::new(),
+    });
+    let q_res = worker.network().transport().request(gw.peer_id(), &q).await;
+    assert!(matches!(
+        q_res,
+        Err(control_plane::TransportError::Remote {
+            code: RpcErrorCode::Rejected,
+            ..
+        })
+    ));
+
+    let l = Message::RagDocListRequest(RagDocListRequest { tag_filter: None });
+    let l_res = worker.network().transport().request(gw.peer_id(), &l).await;
+    assert!(matches!(
+        l_res,
+        Err(control_plane::TransportError::Remote {
+            code: RpcErrorCode::Rejected,
+            ..
+        })
+    ));
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+    gw.shutdown().await;
+    worker.shutdown().await;
+}

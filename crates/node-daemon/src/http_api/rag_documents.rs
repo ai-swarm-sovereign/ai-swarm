@@ -303,21 +303,25 @@ fn parse_document_request(headers: &HeaderMap, body: &[u8]) -> Result<ParsedDocu
 }
 
 fn eligible_knowledge_silos(state: &HttpApiState) -> Vec<String> {
-    let mut candidates: Vec<String> = state
-        .net
-        .registry()
-        .healthy_infos()
-        .into_iter()
-        .filter(|info| {
-            info.capability.peer_id != state.local_peer_id
-                && (matches!(info.role, NodeRole::Hybrid | NodeRole::KnowledgeContributor)
-                    || info
-                        .knowledge
-                        .as_ref()
-                        .is_some_and(|k| k.embedder_id == state.embedder.id()))
-        })
-        .map(|info| info.capability.peer_id)
-        .collect();
+    let mut candidates: Vec<String> = if state.rag_private || state.air_gapped {
+        Vec::new()
+    } else {
+        state
+            .net
+            .registry()
+            .healthy_infos()
+            .into_iter()
+            .filter(|info| {
+                info.capability.peer_id != state.local_peer_id
+                    && (matches!(info.role, NodeRole::Hybrid | NodeRole::KnowledgeContributor)
+                        || info
+                            .knowledge
+                            .as_ref()
+                            .is_some_and(|k| k.embedder_id == state.embedder.id()))
+            })
+            .map(|info| info.capability.peer_id)
+            .collect()
+    };
     if state.knowledge.is_some() {
         candidates.push(state.local_peer_id.clone());
     }

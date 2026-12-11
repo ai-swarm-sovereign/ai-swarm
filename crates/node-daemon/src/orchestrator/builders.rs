@@ -484,7 +484,9 @@ impl Orchestrator {
             if let Some(data_dir) = &config.data_dir {
                 let index_path = data_dir.join(rag::INDEX_FILE);
                 let store = rag::load_or_create_store(&index_path, embedder).await?;
-                let mut state = KnowledgeState::new(store).with_persistence_path(Some(index_path));
+                let mut state = KnowledgeState::new(store)
+                    .with_persistence_path(Some(index_path))
+                    .with_private_corpus(config.rag_private);
                 if let Some(enricher) = contextual_enricher {
                     state = state.with_enricher(enricher);
                 }
@@ -505,7 +507,8 @@ impl Orchestrator {
             let mut state = KnowledgeState::new(knowledge_plane::LocalVectorStore::new_turboquant(
                 embedder.id(),
                 dim,
-            ));
+            ))
+            .with_private_corpus(config.rag_private);
             if let Some(enricher) = contextual_enricher {
                 state = state.with_enricher(enricher);
             }
@@ -524,8 +527,9 @@ impl Orchestrator {
             contextual = contextual_enricher.is_some(),
             "knowledge index ready"
         );
-        let mut state =
-            KnowledgeState::new(store).with_persistence_path(Some(dir.join(rag::INDEX_FILE)));
+        let mut state = KnowledgeState::new(store)
+            .with_persistence_path(Some(dir.join(rag::INDEX_FILE)))
+            .with_private_corpus(config.rag_private);
         if let Some(enricher) = contextual_enricher {
             state = state.with_enricher(enricher);
         }

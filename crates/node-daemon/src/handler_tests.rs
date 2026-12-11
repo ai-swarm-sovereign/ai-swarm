@@ -469,3 +469,191 @@ async fn speculative_round1_truncates_unsettled_tail_without_offset_mismatch() {
         Message::ForwardResponse(_)
     ));
 }
+
+#[tokio::test]
+async fn remote_rag_write_is_rejected_by_default_and_allowed_when_enabled() {
+    use control_plane::{ControlPlaneNetwork, LayerPlan, NetworkConfig};
+    use knowledge_plane::{compress_payload_zstd, DeterministicHashEmbedder, LocalVectorStore};
+    use std::net::SocketAddr;
+
+    let embedder = Arc::new(DeterministicHashEmbedder::new(8));
+    let store = LocalVectorStore::new(embedder.id(), 8);
+    let knowledge = Arc::new(KnowledgeState::new(store));
+
+    let make_ingest = |filename: &str, text: &str| {
+        let (compressed, uncompressed_len) = compress_payload_zstd(text.as_bytes()).unwrap();
+        Message::RagIngestRequest(RagIngestRequest {
+            filename: filename.into(),
+            compressed_body: bytes::Bytes::from(compressed),
+            uncompressed_len,
+            tags: vec!["t1".into()],
+            timestamp_ms: 1_700_000_000_000,
+        })
+    };
+    let make_delete = |doc_id: String| {
+        Message::RagDocDeleteRequest(RagDocDeleteRequest {
+            document_id: doc_id,
+            tag: None,
+        })
+    };
+
+    // Default handler (`allow_remote_rag_write == false`) rejects both ingest & delete.
+    let default_h = handler(true)
+        .await
+        .with_knowledge(knowledge.clone())
+        .with_embedder(embedder.clone());
+    assert_eq!(
+        code(
+            &default_h
+                .handle(&"remote-peer".into(), make_ingest("secret.md", "hello"))
+                .await
+        ),
+        Some(RpcErrorCode::Rejected)
+    );
+    assert_eq!(
+        code(
+            &default_h
+                .handle(&"remote-peer".into(), make_delete("deadbeef".into()))
+                .await
+        ),
+        Some(RpcErrorCode::Rejected)
+    );
+    assert!(knowledge.is_empty());
+
+    // Opt-in `--allow-remote-rag-write` with an attached network permits ingest and delete.
+    let net = ControlPlaneNetwork::start(
+        NetworkConfig {
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            plan: LayerPlan::default(),
+            lan_discovery: false,
+            ..NetworkConfig::default()
+        },
+        Arc::new(handler(true).await),
+    )
+    .await
+    .expect("start control plane");
+
+    let writable_h = handler(true)
+        .await
+        .with_knowledge(knowledge.clone())
+        .with_embedder(embedder)
+        .with_allow_remote_rag_write(true)
+        .with_rag_allowed_peers(["trusted-writer"]);
+    writable_h.attach_network(&net);
+
+    // Unlisted peer is still rejected even when allow_remote_rag_write is true.
+    assert_eq!(
+        code(
+            &writable_h
+                .handle(&"unlisted-peer".into(), make_ingest("evil.md", "poison"))
+                .await
+        ),
+        Some(RpcErrorCode::Rejected)
+    );
+    assert!(knowledge.is_empty());
+
+    // Listed peer ingests and deletes cleanly.
+    let Message::RagIngestResponse(ingest_resp) = writable_h
+        .handle(
+            &"trusted-writer".into(),
+            make_ingest("allowed.md", "trusted corpus note"),
+        )
+        .await
+    else {
+        panic!("expected RagIngestResponse");
+    };
+    assert!(!ingest_resp.deduplicated);
+    assert_eq!(knowledge.total_documents(), 1);
+
+    let Message::RagDocDeleteResponse(del_resp) = writable_h
+        .handle(
+            &"trusted-writer".into(),
+            make_delete(ingest_resp.document_id),
+        )
+        .await
+    else {
+        panic!("expected RagDocDeleteResponse");
+    };
+    assert!(del_resp.deleted);
+    assert_eq!(knowledge.total_documents(), 0);
+
+    net.shutdown().await;
+}
+
+#[tokio::test]
+async fn rag_private_and_allowed_peers_enforce_read_isolation() {
+    let mut store = knowledge_plane::LocalVectorStore::new("e1", 2);
+    store
+        .add_chunk("doc.md#0".into(), "private note".into(), vec![1.0, 0.0])
+        .unwrap();
+    let knowledge = Arc::new(KnowledgeState::new(store));
+
+    let query = Message::RagQueryRequest(RagQueryRequest {
+        session_id: SessionId(9),
+        embedder_id: "e1".into(),
+        query_embedding: vec![1.0, 0.0],
+        lsh_keys: vec![0],
+        top_k: 1,
+        query_text: None,
+        document_ids: Vec::new(),
+    });
+    let list = Message::RagDocListRequest(RagDocListRequest { tag_filter: None });
+
+    // Private with empty allowlist rejects every remote peer for both query & list.
+    let private_closed = handler(true)
+        .await
+        .with_knowledge(knowledge.clone())
+        .with_rag_private(true);
+    assert_eq!(
+        code(&private_closed.handle(&"peer-a".into(), query.clone()).await),
+        Some(RpcErrorCode::Rejected)
+    );
+    assert_eq!(
+        code(&private_closed.handle(&"peer-a".into(), list.clone()).await),
+        Some(RpcErrorCode::Rejected)
+    );
+
+    // Private with `--rag-allowed-peers` permits listed peers (normalizing sha256:/case) and rejects others.
+    let allowed_hex = "ab".repeat(32);
+    let private_scoped = handler(true)
+        .await
+        .with_knowledge(knowledge.clone())
+        .with_rag_private(true)
+        .with_rag_allowed_peers([format!("SHA256:{}", allowed_hex.to_ascii_uppercase())]);
+    assert!(matches!(
+        private_scoped.handle(&allowed_hex, query.clone()).await,
+        Message::RagQueryResponse(_)
+    ));
+    assert!(matches!(
+        private_scoped.handle(&allowed_hex, list.clone()).await,
+        Message::RagDocListResponse(_)
+    ));
+    assert_eq!(
+        code(&private_scoped.handle(&"cd".repeat(32), query.clone()).await),
+        Some(RpcErrorCode::Rejected)
+    );
+    assert_eq!(
+        code(&private_scoped.handle(&"cd".repeat(32), list.clone()).await),
+        Some(RpcErrorCode::Rejected)
+    );
+
+    // Non-private with explicit `--rag-allowed-peers` still enforces the allowlist.
+    let non_private_scoped = handler(true)
+        .await
+        .with_knowledge(knowledge)
+        .with_rag_allowed_peers(["peer-a"]);
+    assert!(matches!(
+        non_private_scoped
+            .handle(&"peer-a".into(), query.clone())
+            .await,
+        Message::RagQueryResponse(_)
+    ));
+    assert_eq!(
+        code(&non_private_scoped.handle(&"peer-b".into(), query).await),
+        Some(RpcErrorCode::Rejected)
+    );
+    assert_eq!(
+        code(&non_private_scoped.handle(&"peer-b".into(), list).await),
+        Some(RpcErrorCode::Rejected)
+    );
+}

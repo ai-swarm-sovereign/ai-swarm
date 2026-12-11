@@ -369,9 +369,11 @@ impl Orchestrator {
             activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
         };
         self.net.set_local_capability(capability);
-        if let Some(knowledge) = &self.knowledge {
-            if !knowledge.is_empty() {
-                self.net.set_local_knowledge(Some(knowledge.advert()));
+        if !self.config.rag_private {
+            if let Some(knowledge) = &self.knowledge {
+                if !knowledge.is_empty() {
+                    self.net.set_local_knowledge(Some(knowledge.advert()));
+                }
             }
         }
         if assigned.is_some() {
@@ -397,7 +399,7 @@ impl Orchestrator {
                 }
             };
             info!(accepted, "registered with the swarm");
-            if self.knowledge.as_ref().is_some_and(|k| !k.is_empty()) {
+            if !self.config.rag_private && self.knowledge.as_ref().is_some_and(|k| !k.is_empty()) {
                 let acked = self.net.publish_knowledge().await.unwrap_or(0);
                 info!(peers = acked, "published knowledge centroids");
             }

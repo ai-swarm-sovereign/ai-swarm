@@ -475,6 +475,34 @@ pub struct CliArgs {
     #[arg(long, value_parser = parse_positive_usize, value_name = "TOKENS", global = true)]
     pub rag_max_context_tokens: Option<usize>,
 
+    /// Allow remote peers to mutate this node's RAG store via QUIC (`RagIngestRequest` /
+    /// `RagDocDeleteRequest`). Disabled by default (`false`) so documents can only be
+    /// modified via the local HTTP gateway or `--knowledge-dir` (also `HARMONY_ALLOW_REMOTE_RAG_WRITE`).
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub allow_remote_rag_write: bool,
+
+    /// Keep this node's RAG corpus private: suppresses LSH centroid/Bloom filter
+    /// publication (`PublishCentroids`) and rejects remote QUIC `RagQueryRequest` /
+    /// `RagDocListRequest` from peers outside `--rag-allowed-peers`
+    /// (defaults to `true` under `--air-gapped` or gateway-only local corpus, `false` otherwise;
+    /// pass `--rag-private` or `--rag-private=false`; also `HARMONY_RAG_PRIVATE`).
+    #[arg(
+        long,
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_name = "BOOL",
+        global = true
+    )]
+    pub rag_private: Option<bool>,
+
+    /// Comma-separated allowlist of `PeerId`s permitted to query/list (and, when
+    /// `--allow-remote-rag-write` is enabled, mutate) this node's RAG store over QUIC
+    /// (also `HARMONY_RAG_ALLOWED_PEERS`).
+    #[arg(long, value_delimiter = ',', value_name = "PEER_ID", global = true)]
+    pub rag_allowed_peers: Vec<String>,
+
     /// Embedding model for the local runtime (default: its first listed
     /// model). All contributors must use the same one.
     #[arg(long, value_name = "NAME", requires = "local_runtime_url")]
@@ -780,6 +808,9 @@ impl CliArgs {
             && !self.allow_unauthenticated_cluster
             && self.allowed_peers.is_empty()
             && self.allowed_peers_file.is_none()
+            && !self.allow_remote_rag_write
+            && self.rag_private.is_none()
+            && self.rag_allowed_peers.is_empty()
             && self.dns_seed.is_empty()
             && self.generate_tokens == 32
             && !self.print_token

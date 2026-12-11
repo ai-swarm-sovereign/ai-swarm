@@ -114,6 +114,7 @@ pub struct HttpApiState {
     data_dir: std::path::PathBuf,
     trusted_providers: Vec<String>,
     pub(super) air_gapped: bool,
+    pub(super) rag_private: bool,
     http_listen_addr: String,
     pub(super) http_tls_enabled: bool,
     pub(super) allow_remote_credential_reveal: bool,
@@ -288,6 +289,7 @@ impl HttpApiState {
             data_dir: resolve_data_dir(None),
             trusted_providers: vec!["huggingface".to_string()],
             air_gapped: false,
+            rag_private: false,
             http_listen_addr: "127.0.0.1:8787".to_string(),
             http_tls_enabled: false,
             allow_remote_credential_reveal: false,
@@ -301,6 +303,13 @@ impl HttpApiState {
             self.trusted_providers =
                 crate::cli::config::sanitize_air_gapped_providers(&self.trusted_providers);
         }
+        self
+    }
+
+    /// Configure whether the gateway's local RAG corpus is private (`--rag-private`),
+    /// preventing uploaded documents from being forwarded to remote silos.
+    pub fn with_rag_private(mut self, rag_private: bool) -> Self {
+        self.rag_private = rag_private;
         self
     }
 
