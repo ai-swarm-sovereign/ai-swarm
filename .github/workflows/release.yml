@@ -38,7 +38,7 @@ jobs:
             features: ""
             bin_name: harmony.exe
           - artifact: harmony-macos-arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             features: ""
             bin_name: harmony
@@ -63,11 +63,12 @@ jobs:
         with:
           cuda: "12.6.0"
           method: 'network'
-          sub-packages: '["cuda-nvcc-12-6", "cuda-cudart-dev-12-6", "libcublas-dev-12-6", "cuda-nvrtc-dev-12-6", "libcurand-dev-12-6"]'
+          sub-packages: '["nvcc", "cudart-dev", "nvrtc-dev"]'
+          non-cuda-sub-packages: '["libcublas-dev", "libcurand-dev"]'
       - uses: Jimver/cuda-toolkit@v0.2.22
         if: ${{ matrix.cuda == true && runner.os == 'Windows' }}
         with:
-          cuda: "12.6.0"
+          cuda: "13.2.0"
           method: network
       - uses: dtolnay/rust-toolchain@stable
         with:
