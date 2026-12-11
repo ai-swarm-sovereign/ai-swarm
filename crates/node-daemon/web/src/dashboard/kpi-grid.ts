@@ -1,3 +1,4 @@
+import { normalizeHealthStatus } from "../shared/api-client.js";
 import type { PeerDetail, SwarmStatus } from "../shared/types.js";
 import type { CoverageSummary } from "./pipeline-topology.js";
 
@@ -41,13 +42,27 @@ export function updateKpis(
 ): void {
   const knownPeers = Number(status.known_peers || 0);
   const meshPeers = Number(status.mesh_peers || 0);
+  const peers = Array.isArray(status.peers) ? status.peers : [];
+  const totalNodes = peers.length > 0 ? peers.length : Math.max(knownPeers, meshPeers);
+  const healthyNodes =
+    peers.length > 0
+      ? peers.filter((p) => normalizeHealthStatus(p.health_status) === "HEALTHY").length
+      : knownPeers;
+  const localNodes =
+    peers.length > 0
+      ? status.peer_id
+        ? peers.filter((p) => p.peer_id === status.peer_id).length
+        : Math.max(0, totalNodes - meshPeers)
+      : Math.max(0, totalNodes - meshPeers);
+  const remoteNodes =
+    peers.length > 0 ? Math.max(0, totalNodes - localNodes) : meshPeers;
   const totalLayers = Number(status.total_layers || 0);
   const modelCount = Number(status.model_count || 0);
   const verifiedTotal = Number(
     metricValue(metrics, "harmony_verified_tokens_total") || status.verified_tokens_total || 0,
   );
   const meanRtt = mean(
-    (status.peers || []).map((p: PeerDetail) => Number(p.rtt_ms)).filter((v) => Number.isFinite(v)),
+    peers.map((p: PeerDetail) => Number(p.rtt_ms)).filter((v) => Number.isFinite(v)),
   );
   const kvSessions = Number(
     metricValue(metrics, "harmony_active_kv_sessions") || status.active_kv_sessions || 0,
@@ -64,7 +79,14 @@ export function updateKpis(
         ? badge("ok", "100% READY")
         : badge("warn", "PARTIAL");
 
-  const meshBadge = meshPeers > 0 ? badge("ok", "HEALTHY") : badge("bad", "NO MESH");
+  const meshBadge =
+    totalNodes === 0
+      ? badge("bad", "NO NODES")
+      : healthyNodes >= totalNodes
+        ? badge("ok", "HEALTHY")
+        : healthyNodes > 0
+          ? badge("warn", "DEGRADED")
+          : badge("bad", "UNHEALTHY");
   const rttBadge = !Number.isFinite(meanRtt)
     ? badge("bad", "NO RTT")
     : meanRtt < 5
@@ -101,7 +123,7 @@ export function updateKpis(
   const auditRate = Number(status.audit_rate ?? 0.05);
   const queueTier = status.queue_tier || "consumer";
 
-  const cards = [
+  const cards: Array<{ title: string; value: string; sublabel?: string; badge: string }> = [
     {
       title: "Pipeline Layer Coverage",
       value: `${coverage.covered} / ${totalLayers || "unknown"}   models=${modelCount}`,
@@ -109,7 +131,8 @@ export function updateKpis(
     },
     {
       title: "Healthy Mesh Peers",
-      value: `${meshPeers} mesh / ${knownPeers} known`,
+      value: `${healthyNodes} / ${totalNodes} ${totalNodes === 1 ? "node" : "nodes"}`,
+      sublabel: `${localNodes} local · ${remoteNodes} remote ${remoteNodes === 1 ? "peer" : "peers"}`,
       badge: meshBadge,
     },
     {
@@ -150,6 +173,7 @@ export function updateKpis(
     <div class="kpi">
       <h3>${c.title}</h3>
       <div class="value">${c.value}</div>
+      ${c.sublabel ? `<div class="mono">${c.sublabel}</div>` : ""}
       ${c.badge}
     </div>
   `,

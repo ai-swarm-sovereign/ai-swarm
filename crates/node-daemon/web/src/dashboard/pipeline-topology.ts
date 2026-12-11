@@ -32,12 +32,58 @@ function shortPeer(id: string): string {
   return (id || "unknown").slice(0, 8);
 }
 
+export function normalizeHostIp(rawHost: string): string {
+  const trimmed = String(rawHost || "").trim();
+  const unwrapped =
+    trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  const lower = unwrapped.toLowerCase();
+  if (
+    lower === "0.0.0.0" ||
+    lower === "::" ||
+    lower === "::1" ||
+    lower === "localhost" ||
+    lower === "local / gateway" ||
+    lower === "::ffff:0.0.0.0" ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower) ||
+    /^::ffff:127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)
+  ) {
+    return "127.0.0.1";
+  }
+  return unwrapped;
+}
+
+export function formatHostLabel(hostIp: string): string {
+  if (hostIp === "127.0.0.1") {
+    return "Local Host (127.0.0.1)";
+  }
+  if (hostIp === "quarantined") {
+    return "Quarantined";
+  }
+  return `Host ${hostIp}`;
+}
+
+function parseHostFromAddr(addr: string): string {
+  const trimmed = String(addr || "").trim();
+  if (!trimmed) return "127.0.0.1";
+  if (trimmed.startsWith("[")) {
+    const close = trimmed.indexOf("]");
+    if (close > 1) {
+      return normalizeHostIp(trimmed.slice(1, close));
+    }
+  }
+  const lastColon = trimmed.lastIndexOf(":");
+  const firstColon = trimmed.indexOf(":");
+  if (lastColon > 0 && firstColon === lastColon) {
+    return normalizeHostIp(trimmed.slice(0, lastColon));
+  }
+  return normalizeHostIp(trimmed);
+}
+
 export function hostFromListenAddr(peer: Pick<PeerDetail, "host_ip" | "listen_addr">): string {
-  if (peer.host_ip && peer.host_ip !== "unknown") return peer.host_ip;
-  const addr = String(peer.listen_addr || "");
-  if (!addr) return "local / gateway";
-  const lastColon = addr.lastIndexOf(":");
-  return lastColon > 0 ? addr.slice(0, lastColon) : addr;
+  if (peer.host_ip && peer.host_ip !== "unknown") {
+    return normalizeHostIp(peer.host_ip);
+  }
+  return parseHostFromAddr(peer.listen_addr);
 }
 
 export function groupPeersByMachine(peers: readonly PeerDetail[]): MachineGroup[] {
@@ -296,7 +342,7 @@ function renderMachineCard(
   return `
     <div class="machine-card">
       <div class="machine-head">
-        <span>Host ${escapeHtml(group.hostIp)}</span>
+        <span>${escapeHtml(formatHostLabel(group.hostIp))}</span>
         <span class="pill">${group.peers.length} node(s) · ${(group.totalRamMb / 1024).toFixed(1)}G RAM${
           group.totalVramMb > 0 ? ` / ${(group.totalVramMb / 1024).toFixed(1)}G VRAM` : ""
         }</span>

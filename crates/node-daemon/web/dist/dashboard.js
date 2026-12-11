@@ -899,13 +899,18 @@
   function updateKpis(kpisEl2, status, metrics, throughputToks, coverage) {
     const knownPeers = Number(status.known_peers || 0);
     const meshPeers = Number(status.mesh_peers || 0);
+    const peers = Array.isArray(status.peers) ? status.peers : [];
+    const totalNodes = peers.length > 0 ? peers.length : Math.max(knownPeers, meshPeers);
+    const healthyNodes = peers.length > 0 ? peers.filter((p) => normalizeHealthStatus(p.health_status) === "HEALTHY").length : knownPeers;
+    const localNodes = peers.length > 0 ? status.peer_id ? peers.filter((p) => p.peer_id === status.peer_id).length : Math.max(0, totalNodes - meshPeers) : Math.max(0, totalNodes - meshPeers);
+    const remoteNodes = peers.length > 0 ? Math.max(0, totalNodes - localNodes) : meshPeers;
     const totalLayers = Number(status.total_layers || 0);
     const modelCount = Number(status.model_count || 0);
     const verifiedTotal = Number(
       metricValue(metrics, "harmony_verified_tokens_total") || status.verified_tokens_total || 0
     );
     const meanRtt = mean(
-      (status.peers || []).map((p) => Number(p.rtt_ms)).filter((v) => Number.isFinite(v))
+      peers.map((p) => Number(p.rtt_ms)).filter((v) => Number.isFinite(v))
     );
     const kvSessions = Number(
       metricValue(metrics, "harmony_active_kv_sessions") || status.active_kv_sessions || 0
@@ -915,7 +920,7 @@
       metricValue(metrics, "harmony_failovers_total") || status.failovers_total || 0
     );
     const coverageBadge = coverage.covered === 0 ? badge2("bad", "NO WORKERS") : totalLayers > 0 && coverage.covered >= totalLayers ? badge2("ok", "100% READY") : badge2("warn", "PARTIAL");
-    const meshBadge = meshPeers > 0 ? badge2("ok", "HEALTHY") : badge2("bad", "NO MESH");
+    const meshBadge = totalNodes === 0 ? badge2("bad", "NO NODES") : healthyNodes >= totalNodes ? badge2("ok", "HEALTHY") : healthyNodes > 0 ? badge2("warn", "DEGRADED") : badge2("bad", "UNHEALTHY");
     const rttBadge = !Number.isFinite(meanRtt) ? badge2("bad", "NO RTT") : meanRtt < 5 ? badge2("ok", "LAN") : meanRtt <= 50 ? badge2("warn", "WAN") : badge2("bad", "HIGH RTT");
     const failoverBadge = failovers === 0 ? badge2("ok", "STABLE") : failovers <= 2 ? badge2("warn", "DEGRADED") : badge2("bad", "UNSTABLE");
     const kvCompression = Number(
@@ -950,7 +955,8 @@
       },
       {
         title: "Healthy Mesh Peers",
-        value: `${meshPeers} mesh / ${knownPeers} known`,
+        value: `${healthyNodes} / ${totalNodes} ${totalNodes === 1 ? "node" : "nodes"}`,
+        sublabel: `${localNodes} local \xB7 ${remoteNodes} remote ${remoteNodes === 1 ? "peer" : "peers"}`,
         badge: meshBadge
       },
       {
@@ -989,6 +995,7 @@
     <div class="kpi">
       <h3>${c.title}</h3>
       <div class="value">${c.value}</div>
+      ${c.sublabel ? `<div class="mono">${c.sublabel}</div>` : ""}
       ${c.badge}
     </div>
   `
@@ -999,12 +1006,45 @@
   function shortPeer2(id) {
     return (id || "unknown").slice(0, 8);
   }
+  function normalizeHostIp(rawHost) {
+    const trimmed = String(rawHost || "").trim();
+    const unwrapped = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+    const lower = unwrapped.toLowerCase();
+    if (lower === "0.0.0.0" || lower === "::" || lower === "::1" || lower === "localhost" || lower === "local / gateway" || lower === "::ffff:0.0.0.0" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower) || /^::ffff:127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)) {
+      return "127.0.0.1";
+    }
+    return unwrapped;
+  }
+  function formatHostLabel(hostIp) {
+    if (hostIp === "127.0.0.1") {
+      return "Local Host (127.0.0.1)";
+    }
+    if (hostIp === "quarantined") {
+      return "Quarantined";
+    }
+    return `Host ${hostIp}`;
+  }
+  function parseHostFromAddr(addr) {
+    const trimmed = String(addr || "").trim();
+    if (!trimmed) return "127.0.0.1";
+    if (trimmed.startsWith("[")) {
+      const close = trimmed.indexOf("]");
+      if (close > 1) {
+        return normalizeHostIp(trimmed.slice(1, close));
+      }
+    }
+    const lastColon = trimmed.lastIndexOf(":");
+    const firstColon = trimmed.indexOf(":");
+    if (lastColon > 0 && firstColon === lastColon) {
+      return normalizeHostIp(trimmed.slice(0, lastColon));
+    }
+    return normalizeHostIp(trimmed);
+  }
   function hostFromListenAddr(peer) {
-    if (peer.host_ip && peer.host_ip !== "unknown") return peer.host_ip;
-    const addr = String(peer.listen_addr || "");
-    if (!addr) return "local / gateway";
-    const lastColon = addr.lastIndexOf(":");
-    return lastColon > 0 ? addr.slice(0, lastColon) : addr;
+    if (peer.host_ip && peer.host_ip !== "unknown") {
+      return normalizeHostIp(peer.host_ip);
+    }
+    return parseHostFromAddr(peer.listen_addr);
   }
   function groupPeersByMachine(peers) {
     const byHost = /* @__PURE__ */ new Map();
@@ -1204,7 +1244,7 @@
     return `
     <div class="machine-card">
       <div class="machine-head">
-        <span>Host ${escapeHtml(group.hostIp)}</span>
+        <span>${escapeHtml(formatHostLabel(group.hostIp))}</span>
         <span class="pill">${group.peers.length} node(s) \xB7 ${(group.totalRamMb / 1024).toFixed(1)}G RAM${group.totalVramMb > 0 ? ` / ${(group.totalVramMb / 1024).toFixed(1)}G VRAM` : ""}</span>
       </div>
       <div class="stage-row">${cards}</div>

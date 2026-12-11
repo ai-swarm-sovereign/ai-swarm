@@ -133,18 +133,57 @@ pub(crate) fn aggregate_cluster_kv(
     }
 }
 
-fn extract_host_ip(listen_addr: &str) -> String {
-    listen_addr
-        .parse::<std::net::SocketAddr>()
-        .map(|addr| addr.ip().to_string())
-        .unwrap_or_else(|_| {
-            listen_addr
-                .split(':')
-                .next()
-                .filter(|s| !s.is_empty())
-                .unwrap_or("unknown")
-                .to_string()
-        })
+fn is_local_or_wildcard_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_unspecified() || v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_unspecified() || v4.is_loopback())
+        }
+    }
+}
+
+pub(super) fn extract_host_ip(listen_addr: &str) -> String {
+    let trimmed = listen_addr.trim();
+    if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        let ip = addr.ip();
+        return if is_local_or_wildcard_ip(ip) {
+            "127.0.0.1".to_string()
+        } else {
+            ip.to_string()
+        };
+    }
+
+    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return if is_local_or_wildcard_ip(ip) {
+            "127.0.0.1".to_string()
+        } else {
+            ip.to_string()
+        };
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+
+    if host_part.is_empty() {
+        return "unknown".to_string();
+    }
+    if let Ok(ip) = host_part.parse::<std::net::IpAddr>() {
+        return if is_local_or_wildcard_ip(ip) {
+            "127.0.0.1".to_string()
+        } else {
+            ip.to_string()
+        };
+    }
+    if host_part.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1".to_string()
+    } else {
+        host_part.to_string()
+    }
 }
 
 fn health_state_label(state: PeerHealthState) -> &'static str {
@@ -269,10 +308,16 @@ pub(super) async fn status(
             } else {
                 f64::from(info.load.kv_compression_ratio).max(1.0)
             };
+            let extracted_host = extract_host_ip(&p.listen_addr);
+            let host_ip = if extracted_host == "unknown" && p.peer_id == state.local_peer_id {
+                "127.0.0.1".to_string()
+            } else {
+                extracted_host
+            };
             json!({
                 "peer_id": p.peer_id,
                 "listen_addr": p.listen_addr,
-                "host_ip": extract_host_ip(&p.listen_addr),
+                "host_ip": host_ip,
                 "role": format!("{:?}", info.role),
                 "health_status": health_state_label(health),
                 "layer_range": {"start": p.layer_range.start, "end": p.layer_range.end},

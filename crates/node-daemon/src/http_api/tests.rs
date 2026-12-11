@@ -1747,3 +1747,17 @@ async fn test_token_rotate_requires_api_key_csrf_headers_and_strips_cluster_secr
     state.net.shutdown().await;
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn extract_host_ip_normalizes_wildcard_and_loopback_addresses() {
+    use super::dashboard_metrics::extract_host_ip;
+
+    assert_eq!(extract_host_ip("0.0.0.0:7777"), "127.0.0.1");
+    assert_eq!(extract_host_ip("127.0.0.1:7779"), "127.0.0.1");
+    assert_eq!(extract_host_ip("[::]:7777"), "127.0.0.1");
+    assert_eq!(extract_host_ip("[::1]:7779"), "127.0.0.1");
+    assert_eq!(extract_host_ip("localhost:7777"), "127.0.0.1");
+    assert_eq!(extract_host_ip("10.0.0.10:7777"), "10.0.0.10");
+    assert_eq!(extract_host_ip("[2001:db8::1]:7777"), "2001:db8::1");
+    assert_eq!(extract_host_ip(""), "unknown");
+}
