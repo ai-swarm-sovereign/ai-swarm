@@ -144,6 +144,7 @@ export function apiAckCredentials(): Promise<CredentialsAckResponse> {
 export function apiRotateToken(): Promise<RevealedCredentialsResponse> {
   return fetchJson<RevealedCredentialsResponse>("/v1/swarm/token/rotate", {
     method: "POST",
+    headers: { "X-Harmony-Action": "rotate-token" },
   });
 }
 

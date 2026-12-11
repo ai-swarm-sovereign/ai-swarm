@@ -82,7 +82,8 @@
   }
   function apiRotateToken() {
     return fetchJson("/v1/swarm/token/rotate", {
-      method: "POST"
+      method: "POST",
+      headers: { "X-Harmony-Action": "rotate-token" }
     });
   }
   function apiGetRecommendation(params) {

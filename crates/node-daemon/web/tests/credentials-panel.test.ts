@@ -6,7 +6,7 @@ import {
   buildCredentialsJsonText,
   CredentialsController,
 } from "../src/dashboard/credentials-panel.js";
-import { getAuthToken, setAuthToken } from "../src/shared/api-client.js";
+import { apiRotateToken, getAuthToken, setAuthToken } from "../src/shared/api-client.js";
 import type { RevealedCredentialsResponse, SwarmStatus } from "../src/shared/types.js";
 
 function mountCredentialsDom(): void {
@@ -98,8 +98,8 @@ describe("CredentialsController (One-Time Reveal, Downloads & Regeneration)", ()
       api_key: "c".repeat(60) + "9876",
       masked_token: "••••••••9876",
       token_last4: "9876",
-      cluster_secret: clusterSecret,
-      join_uri: initialCreds.join_uri,
+      cluster_secret: null,
+      join_uri: null,
       peer_id: "peer-gateway-0001",
       gateway_url: "http://127.0.0.1:8787",
       pending_ui_reveal: true,
@@ -181,6 +181,45 @@ describe("CredentialsController (One-Time Reveal, Downloads & Regeneration)", ()
     expect(rotateMock).toHaveBeenCalledTimes(1);
     expect(getAuthToken()).toBe(rotatedCreds.api_key);
     expect(tokenInput.value).toBe(rotatedCreds.api_key);
+    expect(clusterInput.value).toBe("");
+    expect(joinInput.value).toBe("");
+    expect((document.getElementById("reveal-cluster-secret-group") as HTMLElement).hidden).toBe(true);
+    expect((document.getElementById("reveal-join-uri-group") as HTMLElement).hidden).toBe(true);
     expect(document.getElementById("cred-masked-token")?.textContent).toBe("••••••••9876");
+  });
+
+  it("apiRotateToken sends X-Harmony-Action: rotate-token and Bearer auth header", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          api_key: "d".repeat(64),
+          masked_token: "••••••••dddd",
+          token_last4: "dddd",
+          cluster_secret: null,
+          join_uri: null,
+          peer_id: "peer-gateway-0001",
+          gateway_url: "http://127.0.0.1:8787",
+          pending_ui_reveal: true,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    setAuthToken("old-bearer-token");
+
+    const rotated = await apiRotateToken();
+    expect(rotated.cluster_secret).toBeNull();
+    expect(rotated.join_uri).toBeNull();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/v1/swarm/token/rotate",
+      expect.objectContaining({
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "X-Harmony-Action": "rotate-token",
+          Authorization: "Bearer old-bearer-token",
+        },
+      }),
+    );
   });
 });

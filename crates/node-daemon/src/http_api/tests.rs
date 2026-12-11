@@ -1607,3 +1607,143 @@ async fn test_constant_time_bearer_auth_enforces_exact_match() {
 
     state.net.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_token_rotate_requires_api_key_csrf_headers_and_strips_cluster_secrets() {
+    use super::credentials::post_token_rotate;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "harmony-token-rotate-unit-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    // 1. Disabled API auth (!state.has_api_key()) must return 403 Forbidden.
+    let no_auth_state = test_state(None)
+        .await
+        .with_onboarding_options(
+            temp_dir.clone(),
+            vec!["huggingface".to_string()],
+            "127.0.0.1:8787".to_string(),
+        )
+        .with_credentials_context(Some("cluster-secret-must-stay-hidden".to_string()), false);
+    let mut valid_csrf = HeaderMap::new();
+    valid_csrf.insert("x-harmony-action", "rotate-token".parse().unwrap());
+    let no_auth_resp = post_token_rotate(State(no_auth_state.clone()), valid_csrf).await;
+    assert_eq!(no_auth_resp.status(), StatusCode::FORBIDDEN);
+    no_auth_state.net.shutdown().await;
+
+    // 2. Enabled API auth: test CSRF failures and successful same-origin rotation.
+    let old_key = "1111111111111111111111111111111111111111111111111111111111111111";
+    let state = test_state(Some(old_key.to_string()))
+        .await
+        .with_onboarding_options(
+            temp_dir.clone(),
+            vec!["huggingface".to_string()],
+            "127.0.0.1:8787".to_string(),
+        )
+        .with_credentials_context(Some("cluster-secret-must-stay-hidden".to_string()), false);
+
+    let auth_only = || {
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {old_key}").parse().unwrap(),
+        );
+        h.insert(axum::http::header::HOST, "127.0.0.1:8787".parse().unwrap());
+        h
+    };
+
+    // Missing X-Harmony-Action -> 403
+    let missing_action = post_token_rotate(State(state.clone()), auth_only()).await;
+    assert_eq!(missing_action.status(), StatusCode::FORBIDDEN);
+
+    // Wrong X-Harmony-Action -> 403
+    let mut wrong_action_h = auth_only();
+    wrong_action_h.insert("x-harmony-action", "other-action".parse().unwrap());
+    assert_eq!(
+        post_token_rotate(State(state.clone()), wrong_action_h)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Cross-origin Origin -> 403
+    let mut cross_origin_h = auth_only();
+    cross_origin_h.insert("x-harmony-action", "rotate-token".parse().unwrap());
+    cross_origin_h.insert(
+        axum::http::header::ORIGIN,
+        "https://evil.example".parse().unwrap(),
+    );
+    assert_eq!(
+        post_token_rotate(State(state.clone()), cross_origin_h)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Null Origin -> 403
+    let mut null_origin_h = auth_only();
+    null_origin_h.insert("x-harmony-action", "rotate-token".parse().unwrap());
+    null_origin_h.insert(axum::http::header::ORIGIN, "null".parse().unwrap());
+    assert_eq!(
+        post_token_rotate(State(state.clone()), null_origin_h)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Port mismatch Origin -> 403
+    let mut port_mismatch_h = auth_only();
+    port_mismatch_h.insert("x-harmony-action", "rotate-token".parse().unwrap());
+    port_mismatch_h.insert(
+        axum::http::header::ORIGIN,
+        "http://127.0.0.1:9999".parse().unwrap(),
+    );
+    assert_eq!(
+        post_token_rotate(State(state.clone()), port_mismatch_h)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Sec-Fetch-Site: cross-site / same-site / none -> 403
+    for bad_site in ["cross-site", "same-site", "none"] {
+        let mut h = auth_only();
+        h.insert("x-harmony-action", "rotate-token".parse().unwrap());
+        h.insert("sec-fetch-site", bad_site.parse().unwrap());
+        assert_eq!(
+            post_token_rotate(State(state.clone()), h).await.status(),
+            StatusCode::FORBIDDEN,
+            "Sec-Fetch-Site: {bad_site} must be rejected"
+        );
+    }
+
+    // Valid same-origin request -> 200 OK with cluster_secret: null and join_uri: null
+    let mut ok_h = auth_only();
+    ok_h.insert("x-harmony-action", "rotate-token".parse().unwrap());
+    ok_h.insert("sec-fetch-site", "same-origin".parse().unwrap());
+    ok_h.insert(
+        axum::http::header::ORIGIN,
+        "http://127.0.0.1:8787".parse().unwrap(),
+    );
+    let ok_resp = post_token_rotate(State(state.clone()), ok_h).await;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert!(ok_resp
+        .headers()
+        .get(axum::http::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("no-store")));
+    let body = response_json(ok_resp).await;
+    assert!(body["cluster_secret"].is_null(), "{body}");
+    assert!(body["join_uri"].is_null(), "{body}");
+    let rotated = body["api_key"].as_str().expect("rotated api_key");
+    assert_ne!(rotated, old_key);
+    assert_eq!(rotated.len(), 64);
+
+    state.net.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

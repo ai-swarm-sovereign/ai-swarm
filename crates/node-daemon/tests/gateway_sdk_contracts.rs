@@ -1519,3 +1519,198 @@ async fn test_readyz_reports_warming_up_then_ready_without_auth_or_sensitive_met
     let _ = server.await;
     gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_token_rotate_http_auth_csrf_and_secret_stripping_contract() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "harmony-token-rotate-contract-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let gateway = Orchestrator::start(Config {
+        mode: NodeMode::Client,
+        listen_addr: "127.0.0.1:0".into(),
+        ping_interval_ms: 100,
+        quic_timeout_ms: 2000,
+        probe_environment: false,
+        total_layers: Some(8),
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("start gateway");
+
+    let tok = load_tokenizer(None).expect("tokenizer");
+    let http = reqwest::Client::new();
+
+    // Part A: !state.has_api_key() must return 403 Forbidden.
+    let addr1 = free_addr();
+    let s1 = HttpApiState::new(
+        gateway.network().clone(),
+        ClientConfig {
+            total_layers: 8,
+            ..ClientConfig::default()
+        },
+        None,
+        gateway.drafter(),
+        tok.clone(),
+        Duration::from_secs(2),
+        16,
+        vec!["swarm-auto".to_string()],
+        gateway.peer_id().clone(),
+        Some(8),
+        None,
+        None,
+    )
+    .with_onboarding_options(
+        temp_dir.clone(),
+        vec!["huggingface".into()],
+        addr1.to_string(),
+    )
+    .with_credentials_context(Some("cluster-secret-never-exposed".into()), false);
+    let (tx1, rx1) = watch::channel(false);
+    let srv1 = spawn_http_api(s1, addr1, rx1);
+    let url1 = format!("http://{addr1}");
+    for _ in 0..40 {
+        if http.get(format!("{url1}/healthz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let resp1 = http
+        .post(format!("{url1}/v1/swarm/token/rotate"))
+        .header("x-harmony-action", "rotate-token")
+        .send()
+        .await
+        .expect("rotate without api_key");
+    assert_eq!(resp1.status().as_u16(), 403);
+    let _ = tx1.send(true);
+    let _ = srv1.await;
+
+    // Part B: api_key set enforces Bearer auth, CSRF headers, and strips cluster_secret/join_uri.
+    let addr2 = free_addr();
+    let initial_key = "a".repeat(64);
+    let s2 = HttpApiState::new(
+        gateway.network().clone(),
+        ClientConfig {
+            total_layers: 8,
+            ..ClientConfig::default()
+        },
+        None,
+        gateway.drafter(),
+        tok,
+        Duration::from_secs(2),
+        16,
+        vec!["swarm-auto".to_string()],
+        gateway.peer_id().clone(),
+        Some(8),
+        Some(initial_key.clone()),
+        None,
+    )
+    .with_onboarding_options(
+        temp_dir.clone(),
+        vec!["huggingface".into()],
+        addr2.to_string(),
+    )
+    .with_credentials_context(Some("cluster-secret-never-exposed".into()), false);
+    let (tx2, rx2) = watch::channel(false);
+    let srv2 = spawn_http_api(s2, addr2, rx2);
+    let url2 = format!("http://{addr2}");
+    for _ in 0..40 {
+        if http.get(format!("{url2}/healthz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(
+        http.post(format!("{url2}/v1/swarm/token/rotate"))
+            .header("x-harmony-action", "rotate-token")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        http.post(format!("{url2}/v1/swarm/token/rotate"))
+            .bearer_auth(&initial_key)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    assert_eq!(
+        http.post(format!("{url2}/v1/swarm/token/rotate"))
+            .bearer_auth(&initial_key)
+            .header("x-harmony-action", "rotate-token")
+            .header("origin", "https://attacker.example")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    assert_eq!(
+        http.post(format!("{url2}/v1/swarm/token/rotate"))
+            .bearer_auth(&initial_key)
+            .header("x-harmony-action", "rotate-token")
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+
+    let ok = http
+        .post(format!("{url2}/v1/swarm/token/rotate"))
+        .bearer_auth(&initial_key)
+        .header("x-harmony-action", "rotate-token")
+        .header("origin", &url2)
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .expect("valid rotate");
+    assert_eq!(ok.status().as_u16(), 200);
+    let body: Value = ok.json().await.expect("rotate json");
+    assert!(body["cluster_secret"].is_null(), "{body}");
+    assert!(body["join_uri"].is_null(), "{body}");
+    let new_key = body["api_key"].as_str().expect("new api_key").to_string();
+    assert_ne!(new_key, initial_key);
+
+    assert_eq!(
+        http.get(format!("{url2}/v1/models"))
+            .bearer_auth(&initial_key)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        http.get(format!("{url2}/v1/models"))
+            .bearer_auth(&new_key)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let _ = tx2.send(true);
+    let _ = srv2.await;
+    gateway.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

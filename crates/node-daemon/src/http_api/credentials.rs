@@ -104,6 +104,128 @@ pub(super) async fn post_credentials_ack(
     )
 }
 
+fn csrf_forbidden(message: &str) -> Box<Response> {
+    Box::new(openai_error_response(
+        StatusCode::FORBIDDEN,
+        message.to_string(),
+        "invalid_request_error",
+        Some("csrf_validation_failed"),
+    ))
+}
+
+fn default_port_for_scheme(scheme: &str) -> u16 {
+    if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    }
+}
+
+fn is_same_origin(origin_str: &str, headers: &HeaderMap, http_listen_addr: &str) -> bool {
+    if origin_str.is_empty() || origin_str.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some((scheme_part, rest)) = origin_str.split_once("://") else {
+        return false;
+    };
+    if !(scheme_part.eq_ignore_ascii_case("http") || scheme_part.eq_ignore_ascii_case("https")) {
+        return false;
+    }
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let Ok(origin_uri) = origin_str.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    let (Some(origin_host), Some(origin_auth)) = (origin_uri.host(), origin_uri.authority()) else {
+        return false;
+    };
+    let origin_port = origin_auth
+        .port_u16()
+        .unwrap_or_else(|| default_port_for_scheme(scheme_part));
+
+    let expected_host_str = match headers.get(header::HOST) {
+        Some(raw_host) => {
+            let Ok(h) = raw_host.to_str() else {
+                return false;
+            };
+            h.trim()
+        }
+        None => http_listen_addr.trim(),
+    };
+    if expected_host_str.is_empty()
+        || expected_host_str.contains('/')
+        || expected_host_str.contains('?')
+        || expected_host_str.contains('#')
+        || expected_host_str.contains('@')
+        || expected_host_str.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let Ok(expected_uri) =
+        format!("{scheme_part}://{expected_host_str}").parse::<axum::http::Uri>()
+    else {
+        return false;
+    };
+    let (Some(expected_host), Some(expected_auth)) =
+        (expected_uri.host(), expected_uri.authority())
+    else {
+        return false;
+    };
+    let expected_port = expected_auth
+        .port_u16()
+        .unwrap_or_else(|| default_port_for_scheme(scheme_part));
+
+    origin_host.eq_ignore_ascii_case(expected_host) && origin_port == expected_port
+}
+
+/// Validate same-origin fetch metadata / `Origin` and the custom `X-Harmony-Action`
+/// header on state-changing token rotation requests.
+fn validate_token_rotate_csrf(
+    headers: &HeaderMap,
+    http_listen_addr: &str,
+) -> Result<(), Box<Response>> {
+    let action = headers
+        .get("x-harmony-action")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    if action != Some("rotate-token") {
+        return Err(csrf_forbidden(
+            "Missing or invalid X-Harmony-Action header for token rotation.",
+        ));
+    }
+
+    if let Some(raw_site) = headers.get("sec-fetch-site") {
+        let Ok(site) = raw_site.to_str() else {
+            return Err(csrf_forbidden("Invalid Sec-Fetch-Site header."));
+        };
+        if !site.trim().eq_ignore_ascii_case("same-origin") {
+            return Err(csrf_forbidden(
+                "Cross-site token rotation requests are forbidden.",
+            ));
+        }
+    }
+
+    if let Some(raw_origin) = headers.get(header::ORIGIN) {
+        let Ok(origin_str) = raw_origin.to_str() else {
+            return Err(csrf_forbidden("Invalid Origin header."));
+        };
+        if !is_same_origin(origin_str.trim(), headers, http_listen_addr) {
+            return Err(csrf_forbidden(
+                "Cross-origin token rotation requests are forbidden.",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// `POST /v1/swarm/token/rotate` — rotates the 256-bit CSPRNG bearer token in
 /// `<data_dir>/node-profile.json`, immediately invalidating the previous token,
 /// and opens the one-time UI reveal window (`Cache-Control: no-store`).
@@ -111,7 +233,18 @@ pub(super) async fn post_token_rotate(
     State(state): State<HttpApiState>,
     headers: HeaderMap,
 ) -> Response {
+    if !state.has_api_key() {
+        return no_store(openai_error_response(
+            StatusCode::FORBIDDEN,
+            "Bearer token rotation requires API authentication to be enabled.".to_string(),
+            "invalid_request_error",
+            Some("api_auth_disabled"),
+        ));
+    }
     if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
+        return no_store(*resp);
+    }
+    if let Err(resp) = validate_token_rotate_csrf(&headers, &state.http_listen_addr) {
         return no_store(*resp);
     }
     let new_token = match rotate_api_token(&state.data_dir) {
@@ -133,8 +266,6 @@ pub(super) async fn post_token_rotate(
     state.pending_ui_reveal.store(true, Ordering::SeqCst);
 
     let (masked_token, token_last4) = mask_secret_last4(&new_token);
-    let cluster_secret = state.current_cluster_secret();
-    let join_uri = state.build_join_uri();
     let gateway_url = build_http_base_url(&state.http_listen_addr);
 
     no_store(
@@ -144,8 +275,8 @@ pub(super) async fn post_token_rotate(
                 "api_key": new_token,
                 "masked_token": masked_token,
                 "token_last4": token_last4,
-                "cluster_secret": cluster_secret,
-                "join_uri": join_uri,
+                "cluster_secret": null,
+                "join_uri": null,
                 "peer_id": state.local_peer_id,
                 "gateway_url": gateway_url,
                 "credentials_revealed": true,

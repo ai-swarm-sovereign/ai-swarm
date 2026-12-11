@@ -2318,6 +2318,7 @@ async fn test_placeholder_secrets_ignored_and_one_time_reveal_enforced_across_re
     let rotate_resp = client
         .post(format!("{base_url_1}/v1/swarm/token/rotate"))
         .bearer_auth(&token_1)
+        .header("x-harmony-action", "rotate-token")
         .send()
         .await
         .expect("rotate");
@@ -2328,6 +2329,8 @@ async fn test_placeholder_secrets_ignored_and_one_time_reveal_enforced_across_re
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("no-store")));
     let rotate_json: Value = rotate_resp.json().await.expect("rotate json");
+    assert!(rotate_json["cluster_secret"].is_null());
+    assert!(rotate_json["join_uri"].is_null());
     let token_2 = rotate_json["api_key"]
         .as_str()
         .expect("new api_key")
