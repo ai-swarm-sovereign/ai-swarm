@@ -106,10 +106,12 @@ pub struct HttpApiState {
     http_listen_addr: String,
 }
 
+const THROUGHPUT_WINDOW: Duration = Duration::from_secs(5);
+const THROUGHPUT_DEDUP_INTERVAL: Duration = Duration::from_millis(200);
+
 #[derive(Debug, Clone, Default)]
 struct ThroughputWindow {
-    last_total: u64,
-    last_at: Option<Instant>,
+    samples: VecDeque<(Instant, u64)>,
     tok_per_sec: f64,
 }
 
@@ -531,15 +533,33 @@ impl HttpApiState {
     pub(super) async fn update_tokens_per_second(&self, verified_tokens_total: u64) -> f64 {
         let mut window = self.throughput.lock().await;
         let now = Instant::now();
-        if let Some(last_at) = window.last_at {
-            let dt = now.duration_since(last_at).as_secs_f64();
+        let should_push = match window.samples.back() {
+            None => true,
+            Some(&(last_at, last_total)) => {
+                verified_tokens_total != last_total
+                    || now.duration_since(last_at) >= THROUGHPUT_DEDUP_INTERVAL
+            }
+        };
+        if should_push {
+            window.samples.push_back((now, verified_tokens_total));
+        }
+        while window.samples.len() > 2 {
+            let oldest_at = window.samples.front().map(|s| s.0).unwrap_or(now);
+            if now.duration_since(oldest_at) > THROUGHPUT_WINDOW {
+                window.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        if let (Some(&(first_at, first_total)), Some(&(last_at, last_total))) =
+            (window.samples.front(), window.samples.back())
+        {
+            let dt = last_at.duration_since(first_at).as_secs_f64();
             if dt > f64::EPSILON {
-                let delta = verified_tokens_total.saturating_sub(window.last_total);
+                let delta = last_total.saturating_sub(first_total);
                 window.tok_per_sec = delta as f64 / dt;
             }
         }
-        window.last_at = Some(now);
-        window.last_total = verified_tokens_total;
         window.tok_per_sec
     }
 }

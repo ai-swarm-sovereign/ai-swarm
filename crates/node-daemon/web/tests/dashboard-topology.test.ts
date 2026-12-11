@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ExponentialBackoffPoller } from "../src/shared/api-client.js";
 import type { PeerDetail, SwarmStatus } from "../src/shared/types.js";
+import {
+  computeRollingThroughputToks,
+  type TelemetryHistoryPoint,
+  updateRttChart,
+  updateThroughputChart,
+} from "../src/dashboard/charts.js";
 import { updateKpis } from "../src/dashboard/kpi-grid.js";
 import {
   computeCoverage,
@@ -397,5 +403,203 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
     expect(machinesHtml).toContain("3 node(s)");
     expect(machinesHtml).toContain("Host 192.168.1.44");
     expect(machinesHtml).not.toContain("Host 0.0.0.0");
+  });
+
+  it("excludes local in-process peer from QUIC RTT line chart and scales cleanly to remote RTTs", () => {
+    const rttSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    rttSvg.id = "rtt-chart";
+    const rttLegend = document.createElement("div");
+    rttLegend.id = "rtt-legend";
+    const kpisEl = document.createElement("section");
+    document.body.append(rttSvg, rttLegend, kpisEl);
+
+    const localPeer = makePeer({
+      peer_id: "8d0f84de00001111",
+      is_local: true,
+      rtt_ms: null,
+      layer_range: { start: 0, end: 18 },
+    });
+    const remotePeer = makePeer({
+      peer_id: "7a20b9c300002222",
+      is_local: false,
+      rtt_ms: 0.42,
+      layer_range: { start: 18, end: 28 },
+    });
+    const status: SwarmStatus = {
+      peer_id: localPeer.peer_id,
+      known_peers: 2,
+      mesh_peers: 1,
+      model_count: 1,
+      total_layers: 28,
+      models: ["qwen2.5"],
+      verified_tokens_total: 40,
+      requests_total: 1,
+      failovers_total: 0,
+      active_kv_sessions: 1,
+      tokens_per_second: 12.0,
+      kv_quant_mode: "turboquant",
+      kv_compression_ratio: 4.8,
+      kv_saved_bytes: 1024,
+      cache_hit: "none",
+      early_exit_layer: null,
+      active_adapter: null,
+      rag_route_peers: [],
+      rag_silos: 0,
+      indexed_documents: 0,
+      indexed_chunks: 0,
+      rag_route_top_peers: 3,
+      rag_max_context_tokens: 1500,
+      cluster_auth_enabled: false,
+      api_auth_enabled: false,
+      allowed_peers_count: 0,
+      audit_rate: 0.05,
+      queue_tier: "contributor",
+      status_generated_unix_ms: 1730000000000,
+      layer_coverage: { covered_layers: 28, coverage_ratio: 1 },
+      stages: [],
+      local_model: null,
+      peers: [localPeer, remotePeer],
+    };
+
+    const history: TelemetryHistoryPoint[] = [
+      { at: 1000, totalVerified: 10, tokPerSec: 10, kvSessions: 1, rttByPeer: { [remotePeer.peer_id]: 0.38 } },
+      { at: 2500, totalVerified: 25, tokPerSec: 10, kvSessions: 1, rttByPeer: { [remotePeer.peer_id]: 0.42 } },
+    ];
+
+    updateRttChart(status, history, new Set());
+
+    expect(rttSvg.querySelector(`[data-series="${localPeer.peer_id}"]`)).toBeNull();
+    expect(rttSvg.querySelector(`[data-series="${remotePeer.peer_id}"]`)).not.toBeNull();
+    expect(rttLegend.textContent).toContain("8d0f84de [0..18) in-process (no QUIC hop)");
+    expect(rttLegend.textContent).toContain("7a20b9c3 [18..28) 0.42ms");
+    expect(rttSvg.textContent).toContain("0.50");
+
+    updateKpis(kpisEl, status, { help: {}, type: {}, samples: [] }, 12.0, computeCoverage(status));
+    expect(kpisEl.textContent).toContain("0.42 ms");
+  });
+
+  it("renders dual-scale Y-axes on Throughput And KV Sessions so kv=1 is not pinned to the top border", () => {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.id = "throughput-chart";
+    const legend = document.createElement("div");
+    legend.id = "throughput-legend";
+    document.body.append(svg, legend);
+
+    const history: TelemetryHistoryPoint[] = [
+      { at: 1000, totalVerified: 10, tokPerSec: 1.5, kvSessions: 1, rttByPeer: {} },
+      { at: 2500, totalVerified: 25, tokPerSec: 10.0, kvSessions: 1, rttByPeer: {} },
+    ];
+    updateThroughputChart(history);
+
+    expect(svg.textContent).toContain("12.0");
+    const rightTicks = Array.from(svg.querySelectorAll('text[text-anchor="end"]')).map((t) => t.textContent);
+    expect(rightTicks).toEqual(["4", "3", "2", "1", "0"]);
+
+    const kvPath = svg.querySelector('path[data-series="kv"]')?.getAttribute("d") ?? "";
+    expect(kvPath).toContain(",130");
+    expect(legend.textContent).toContain("throughput 10.00 tok/s");
+    expect(legend.textContent).toContain("kv sessions 1");
+  });
+
+  it("smooths Live Token Throughput over a 5-second rolling window without snapping to 0.00 between polls", () => {
+    const history: TelemetryHistoryPoint[] = [];
+    const r0 = computeRollingThroughputToks(history, 0, 0, 0);
+    expect(r0).toBe(0);
+    history.push({ at: 0, totalVerified: 0, tokPerSec: r0, kvSessions: 0, rttByPeer: {} });
+
+    const r1 = computeRollingThroughputToks(history, 1500, 30, 0);
+    expect(r1).toBeCloseTo(20.0, 4);
+    history.push({ at: 1500, totalVerified: 30, tokPerSec: r1, kvSessions: 1, rttByPeer: {} });
+
+    const r2 = computeRollingThroughputToks(history, 3000, 30, 0);
+    expect(r2).toBeCloseTo(10.0, 4);
+    history.push({ at: 3000, totalVerified: 30, tokPerSec: r2, kvSessions: 1, rttByPeer: {} });
+
+    const r3 = computeRollingThroughputToks(history, 4500, 30, 0);
+    expect(r3).toBeCloseTo(30 / 4.5, 4);
+    history.push({ at: 4500, totalVerified: 30, tokPerSec: r3, kvSessions: 1, rttByPeer: {} });
+
+    const r4 = computeRollingThroughputToks(history, 6000, 30, 0);
+    expect(r4).toBe(0);
+  });
+
+  it("displays steps/s alongside fwd for intermediate pipeline stages instead of verified=0 and 0.0 tok/s", () => {
+    const intermediatePeer = makePeer({
+      peer_id: "8d0f84de00001111",
+      layer_range: { start: 0, end: 18 },
+      forward_steps: 100,
+      verified_tokens: 0,
+      rtt_ms: null,
+    });
+    const exitPeer = makePeer({
+      peer_id: "7a20b9c300002222",
+      layer_range: { start: 18, end: 28 },
+      forward_steps: 100,
+      verified_tokens: 40,
+      rtt_ms: 0.45,
+    });
+
+    const status: SwarmStatus = {
+      peer_id: intermediatePeer.peer_id,
+      known_peers: 2,
+      mesh_peers: 1,
+      model_count: 1,
+      total_layers: 28,
+      models: ["qwen2.5"],
+      verified_tokens_total: 40,
+      requests_total: 1,
+      failovers_total: 0,
+      active_kv_sessions: 1,
+      tokens_per_second: 10,
+      kv_quant_mode: "turboquant",
+      kv_compression_ratio: 4.8,
+      kv_saved_bytes: 1024,
+      cache_hit: "none",
+      early_exit_layer: null,
+      active_adapter: null,
+      rag_route_peers: [],
+      rag_silos: 0,
+      indexed_documents: 0,
+      indexed_chunks: 0,
+      rag_route_top_peers: 3,
+      rag_max_context_tokens: 1500,
+      cluster_auth_enabled: false,
+      api_auth_enabled: false,
+      allowed_peers_count: 0,
+      audit_rate: 0.05,
+      queue_tier: "contributor",
+      status_generated_unix_ms: 1730000000000,
+      layer_coverage: { covered_layers: 28, coverage_ratio: 1 },
+      stages: [],
+      local_model: null,
+      peers: [intermediatePeer, exitPeer],
+    };
+
+    const now = Date.now();
+    const peerCounters = new Map();
+    peerCounters.set(intermediatePeer.peer_id, { tokens: 0, steps: 90, at: now - 1000 });
+    peerCounters.set(exitPeer.peer_id, { tokens: 20, steps: 90, at: now - 1000 });
+
+    renderPipelineTopology(status, computeCoverage(status), {
+      peerCounters,
+      prevForwards: new Map(),
+      selectedPeerId: intermediatePeer.peer_id,
+      onSelect: () => {},
+    });
+
+    const stage0El = document.querySelector(`[data-peer-id="${intermediatePeer.peer_id}"].stage`) as HTMLElement;
+    const stage1El = document.querySelector(`[data-peer-id="${exitPeer.peer_id}"].stage`) as HTMLElement;
+    expect(stage0El.textContent).toContain("fwd=100");
+    expect(stage0El.textContent).toContain("steps/s");
+    expect(stage0El.textContent).not.toContain("verified=0");
+    expect(stage0El.textContent).not.toContain("tok/s");
+
+    expect(stage1El.textContent).toContain("fwd=100");
+    expect(stage1El.textContent).toContain("verified=40");
+    expect(stage1El.textContent).toContain("tok/s");
+
+    const inspectorEl = document.getElementById("node-inspector") as HTMLElement;
+    expect(inspectorEl.textContent).toContain("stage=intermediate");
+    expect(inspectorEl.textContent).not.toContain("verified=0");
   });
 });

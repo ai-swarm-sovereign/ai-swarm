@@ -2,10 +2,20 @@ import { normalizeHealthStatus } from "../shared/api-client.js";
 import type { LayerRange, NodeHealthStatus, PeerDetail, SwarmStatus, WirePrecision } from "../shared/types.js";
 import { escapeHtml } from "../chat/message-list.js";
 
-export interface PeerCounterSample {
+export interface PeerCounterPoint {
   tokens: number;
+  steps: number;
   at: number;
 }
+
+export interface PeerCounterSample {
+  tokens: number;
+  steps?: number;
+  at: number;
+  history?: PeerCounterPoint[];
+}
+
+const PEER_RATE_WINDOW_MS = 5000;
 
 export interface TopologyRenderOptions {
   peerCounters: Map<string, PeerCounterSample>;
@@ -275,7 +285,52 @@ function renderTopologySvg(
   }
 }
 
-function renderInspector(inspectorEl: HTMLElement, peer: PeerDetail | null): void {
+function isIntermediatePipelineStage(peer: Pick<PeerDetail, "layer_range">, totalLayers: number): boolean {
+  const start = Number(peer.layer_range?.start || 0);
+  const end = Number(peer.layer_range?.end || 0);
+  const layerCount = Math.max(0, end - start);
+  return totalLayers > 0 && layerCount > 0 && end < totalLayers;
+}
+
+function computePeerRates(
+  peerCounters: Map<string, PeerCounterSample>,
+  peerId: string,
+  nowTokens: number,
+  nowSteps: number,
+  nowAt: number,
+): { tokRate: number; stepRate: number } {
+  const prev = peerCounters.get(peerId);
+  const points: PeerCounterPoint[] = prev?.history
+    ? prev.history.slice()
+    : prev
+      ? [{ tokens: prev.tokens, steps: prev.steps ?? 0, at: prev.at }]
+      : [];
+  const last = points[points.length - 1];
+  const isDuplicateClickRender =
+    last !== undefined &&
+    nowAt - last.at < 200 &&
+    nowTokens === last.tokens &&
+    nowSteps === last.steps;
+  if (!isDuplicateClickRender) {
+    points.push({ tokens: nowTokens, steps: nowSteps, at: nowAt });
+    while (points.length > 2 && points[0] && nowAt - points[0].at > PEER_RATE_WINDOW_MS) {
+      points.shift();
+    }
+  }
+  peerCounters.set(peerId, { tokens: nowTokens, steps: nowSteps, at: nowAt, history: points });
+  const anchor = points[0];
+  const latest = points[points.length - 1];
+  if (!anchor || !latest || latest.at <= anchor.at) {
+    return { tokRate: 0, stepRate: 0 };
+  }
+  const dtSec = (latest.at - anchor.at) / 1000;
+  return {
+    tokRate: Math.max(0, (latest.tokens - anchor.tokens) / dtSec),
+    stepRate: Math.max(0, (latest.steps - anchor.steps) / dtSec),
+  };
+}
+
+function renderInspector(inspectorEl: HTMLElement, peer: PeerDetail | null, totalLayers = 0): void {
   if (!peer) {
     inspectorEl.textContent = "Select a stage or node card to inspect hardware, KV, and audit telemetry.";
     return;
@@ -284,10 +339,14 @@ function renderInspector(inspectorEl: HTMLElement, peer: PeerDetail | null): voi
     Array.isArray(peer.advertised_adapters) && peer.advertised_adapters.length
       ? peer.advertised_adapters.join(", ")
       : "none";
+  const intermediate = isIntermediatePipelineStage(peer, totalLayers);
+  const stageMetricsLine = intermediate
+    ? `slice=[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) · forward_steps=${Number(peer.forward_steps || 0)} · forwarded=${Number(peer.forwarded_tokens || 0)} · stage=intermediate (activation pass)`
+    : `slice=[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) · forward_steps=${Number(peer.forward_steps || 0)} · verified=${Number(peer.verified_tokens || 0)} · forwarded=${Number(peer.forwarded_tokens || 0)}`;
   inspectorEl.innerHTML = `
     <div><strong>Node ${escapeHtml(peer.peer_id)}</strong> (${escapeHtml(peer.health_status || "HEALTHY")})</div>
     <div>addr=${escapeHtml(peer.listen_addr || "local")} · role=${escapeHtml(peer.role || "Worker")} · spec=${escapeHtml(peer.specialization || "Balanced")} · mode=${escapeHtml(peer.execution_mode)}</div>
-    <div>slice=[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) · forward_steps=${Number(peer.forward_steps || 0)} · verified=${Number(peer.verified_tokens || 0)} · forwarded=${Number(peer.forwarded_tokens || 0)}</div>
+    <div>${stageMetricsLine}</div>
     <div>kv=${escapeHtml(peer.kv_quant_mode || "auto")} (${Number(peer.kv_compression_ratio || 1).toFixed(2)}x, saved=${Number(peer.kv_saved_bytes || 0)} B) · sessions=${Number(peer.active_sessions || 0)} · queue=${Number(peer.queue_depth || 0)}</div>
     <div>cpu=${Number(peer.cpu_load_pct || 0).toFixed(1)}% · ram=${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB · vram=${Number(peer.available_vram_mb || 0)} MB · audit_rate=${(Number(peer.audit_rate ?? 1) * 100).toFixed(1)}% · rag=${Number(peer.rag_documents || 0)}docs/${Number(peer.rag_chunks || 0)}ch · adapters=${escapeHtml(adapters)}</div>
   `;
@@ -306,11 +365,10 @@ function renderMachineCard(
       const layerCount = Math.max(0, end - start);
       const pct = totalLayers > 0 ? (layerCount / totalLayers) * 100 : 0;
       const nowTokens = Number(peer.verified_tokens || 0);
+      const nowSteps = Number(peer.forward_steps || 0);
       const nowAt = Date.now();
-      const prev = peerCounters.get(peer.peer_id);
-      const rate =
-        prev && nowAt > prev.at ? Math.max(0, ((nowTokens - prev.tokens) * 1000) / (nowAt - prev.at)) : 0;
-      peerCounters.set(peer.peer_id, { tokens: nowTokens, at: nowAt });
+      const { tokRate, stepRate } = computePeerRates(peerCounters, peer.peer_id, nowTokens, nowSteps, nowAt);
+      const intermediate = isIntermediatePipelineStage(peer, totalLayers);
 
       const hasGpu = Number(peer.available_vram_mb || 0) > 0;
       const computeBadge = hasGpu
@@ -323,6 +381,9 @@ function renderMachineCard(
         peer.rtt_ms !== null && Number.isFinite(Number(peer.rtt_ms))
           ? `${Number(peer.rtt_ms).toFixed(2)} ms`
           : "rtt n/a";
+      const telemetryLine = intermediate
+        ? `fwd=${nowSteps} · q=${Number(peer.queue_depth || 0)} · ${stepRate.toFixed(1)} steps/s`
+        : `fwd=${nowSteps} · verified=${Math.floor(nowTokens)} · q=${Number(peer.queue_depth || 0)} · ${tokRate.toFixed(1)} tok/s`;
       return `
         <div class="${sel}" data-peer-id="${escapeHtml(peer.peer_id)}">
           <div class="stage-head">
@@ -334,7 +395,7 @@ function renderMachineCard(
             <span class="pill ${classForRtt(peer.rtt_ms)}">${rttLabel}</span>
           </div>
           <div class="stage-meter"><div class="stage-fill" style="width:${Math.max(4, Math.min(100, pct))}%"></div></div>
-          <div class="mono">fwd=${Number(peer.forward_steps || 0)} · verified=${Math.floor(nowTokens)} · q=${Number(peer.queue_depth || 0)} · ${rate.toFixed(1)} tok/s</div>
+          <div class="mono">${telemetryLine}</div>
         </div>
       `;
     })
@@ -426,7 +487,7 @@ export function renderPipelineTopology(
     });
   }
   const inspected = peers.find((p) => p.peer_id === selectedPeerId) ?? peers[0] ?? null;
-  renderInspector(inspectorEl, inspected);
+  renderInspector(inspectorEl, inspected, totalLayers);
 }
 
 

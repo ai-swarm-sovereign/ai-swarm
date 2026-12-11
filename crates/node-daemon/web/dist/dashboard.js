@@ -376,7 +376,13 @@
     }
   };
 
+  // src/chat/message-list.ts
+  function escapeHtml(s) {
+    return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
   // src/dashboard/charts.ts
+  var THROUGHPUT_ROLLING_WINDOW_MS = 5e3;
   var PALETTE = ["#4493f8", "#a371f7", "#39c5cf", "#3fb950", "#d29922", "#f85149", "#ff9bce", "#8ddb8c"];
   function shortPeer(peerId) {
     return (peerId || "unknown").slice(0, 8);
@@ -389,21 +395,44 @@
   function badge(kind, label) {
     return `<span class="dash-badge ${kind}">${label}</span>`;
   }
+  function isLocalInProcessPeer(peer, status) {
+    if (peer.is_local === true) return true;
+    return Boolean(status.peer_id) && peer.peer_id === status.peer_id;
+  }
+  function computeRollingThroughputToks(history2, nowMs, totalVerified, backendTokPerSec, windowMs = THROUGHPUT_ROLLING_WINDOW_MS) {
+    const safeBackend = Number.isFinite(backendTokPerSec) && backendTokPerSec > 0 ? backendTokPerSec : 0;
+    if (!history2.length) {
+      return safeBackend;
+    }
+    const cutoff = nowMs - windowMs;
+    const anchor = history2.find((point) => point.at >= cutoff) ?? history2[history2.length - 1];
+    if (!anchor || nowMs <= anchor.at) {
+      return safeBackend;
+    }
+    const dtSec = (nowMs - anchor.at) / 1e3;
+    const deltaTokens = Math.max(0, totalVerified - anchor.totalVerified);
+    const windowedRate = dtSec > 0 ? deltaTokens / dtSec : 0;
+    return windowedRate > 0 ? windowedRate : safeBackend;
+  }
   function drawLineChart(svg, seriesByName, options) {
     const width = 800;
     const height = 190;
-    const padL = 42;
-    const padR = 10;
-    const padT = 8;
+    const padL = 48;
+    const padR = 12;
+    const padT = 10;
     const padB = 20;
     const innerW = width - padL - padR;
     const innerH = height - padT - padB;
     const allValues = [];
     for (const series of Object.values(seriesByName)) {
-      for (const point of series) allValues.push(point.y);
+      for (const point of series) {
+        if (point.y !== null && Number.isFinite(point.y)) {
+          allValues.push(point.y);
+        }
+      }
     }
-    const maxY = Math.max(options.minY ?? 0, ...allValues, 1);
-    const minY = Math.min(0, ...allValues, options.minY ?? 0);
+    const minY = allValues.length > 0 ? Math.min(options.minY ?? 0, ...allValues) : options.minY ?? 0;
+    const maxY = allValues.length > 0 ? Math.max(Math.max(...allValues) * 1.2, options.minMaxY ?? 0.1, minY + 1e-3) : Math.max(options.emptyMaxY ?? 1, minY + 1e-3);
     const spanY = Math.max(1e-6, maxY - minY);
     const grid = [];
     for (let i = 0; i <= 4; i++) {
@@ -417,10 +446,30 @@
     const yScale = (value) => padT + (maxY - value) / spanY * innerH;
     for (const [name, series] of Object.entries(seriesByName)) {
       if (!series.length) continue;
-      const path = series.map((p, idx) => `${idx === 0 ? "M" : "L"}${xScale(idx, series.length)},${yScale(p.y)}`).join(" ");
-      lines.push(`<path d="${path}" fill="none" stroke="${options.colors?.[name] ?? "#06b6d4"}" stroke-width="2" />`);
+      const color = options.colors?.[name] ?? "#06b6d4";
+      const segments = [];
+      let currentPts = [];
+      const flushSegment = () => {
+        if (currentPts.length >= 2) {
+          const d = currentPts.map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x},${pt.y}`).join(" ");
+          segments.push(`<path data-series="${escapeHtml(name)}" d="${d}" fill="none" stroke="${color}" stroke-width="2" />`);
+        } else if (currentPts.length === 1 && currentPts[0]) {
+          segments.push(`<circle data-series="${escapeHtml(name)}" cx="${currentPts[0].x}" cy="${currentPts[0].y}" r="3" fill="${color}" />`);
+        }
+        currentPts = [];
+      };
+      series.forEach((p, idx) => {
+        if (p.y === null || !Number.isFinite(p.y)) {
+          flushSegment();
+          return;
+        }
+        currentPts.push({ x: xScale(idx, series.length), y: yScale(p.y) });
+      });
+      flushSegment();
+      lines.push(...segments);
     }
-    svg.innerHTML = `<rect x="0" y="0" width="${width}" height="${height}" fill="#0b0f14" />${grid.join("")}${lines.join("")}`;
+    const emptyOverlay = allValues.length === 0 && options.emptyLabel ? `<text x="${padL + innerW / 2}" y="${padT + innerH / 2 + 4}" text-anchor="middle" fill="#64748b" font-size="11" font-family="var(--mono)">${escapeHtml(options.emptyLabel)}</text>` : "";
+    svg.innerHTML = `<rect x="0" y="0" width="${width}" height="${height}" fill="#0b0f14" />${grid.join("")}${lines.join("")}${emptyOverlay}`;
   }
   function updateRttChart(status, history2, hiddenRttPeers2) {
     const svg = document.getElementById("rtt-chart");
@@ -430,18 +479,32 @@
     const colors = {};
     const seriesByPeer = {};
     for (const peer of peers) {
-      if (hiddenRttPeers2.has(peer.peer_id)) continue;
+      if (isLocalInProcessPeer(peer, status) || hiddenRttPeers2.has(peer.peer_id)) continue;
+      const series = history2.map((h) => {
+        const raw = h.rttByPeer[peer.peer_id];
+        return { y: raw !== null && raw !== void 0 && Number.isFinite(Number(raw)) ? Number(raw) : null };
+      });
+      if (!series.some((pt) => pt.y !== null)) continue;
       colors[peer.peer_id] = colorForPeer(peer.peer_id);
-      seriesByPeer[peer.peer_id] = history2.map((h) => ({
-        y: Number.isFinite(Number(h.rttByPeer[peer.peer_id])) ? Number(h.rttByPeer[peer.peer_id]) : 0
-      }));
+      seriesByPeer[peer.peer_id] = series;
     }
-    drawLineChart(svg, seriesByPeer, { colors, minY: 0 });
+    drawLineChart(svg, seriesByPeer, {
+      colors,
+      minY: 0,
+      minMaxY: 0.1,
+      emptyMaxY: 1,
+      emptyLabel: "No remote QUIC RTT samples"
+    });
     legend.innerHTML = peers.map((peer) => {
       const color = colorForPeer(peer.peer_id);
+      const rangeText = `[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)})`;
+      if (isLocalInProcessPeer(peer, status)) {
+        return `<span class="legend-item off" data-local-peer="${escapeHtml(peer.peer_id)}"><span class="legend-dot" style="background:#64748b"></span>${escapeHtml(shortPeer(peer.peer_id))} ${rangeText} in-process (no QUIC hop)</span>`;
+      }
       const cls = hiddenRttPeers2.has(peer.peer_id) ? "legend-item off" : "legend-item";
-      const label = `${shortPeer(peer.peer_id)} [${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) ${Number.isFinite(Number(peer.rtt_ms)) && peer.rtt_ms !== null ? `${Number(peer.rtt_ms).toFixed(2)}ms` : "n/a"}`;
-      return `<button class="${cls}" data-peer="${peer.peer_id}" type="button"><span class="legend-dot" style="background:${color}"></span>${label}</button>`;
+      const hasRtt = peer.rtt_ms !== null && peer.rtt_ms !== void 0 && Number.isFinite(Number(peer.rtt_ms));
+      const label = `${escapeHtml(shortPeer(peer.peer_id))} ${rangeText} ${hasRtt ? `${Number(peer.rtt_ms).toFixed(2)}ms` : "n/a"}`;
+      return `<button class="${cls}" data-peer="${escapeHtml(peer.peer_id)}" type="button"><span class="legend-dot" style="background:${color}"></span>${label}</button>`;
     }).join("");
     for (const btn of Array.from(legend.querySelectorAll("button[data-peer]"))) {
       btn.addEventListener("click", () => {
@@ -457,16 +520,46 @@
     const svg = document.getElementById("throughput-chart");
     const legend = document.getElementById("throughput-legend");
     if (!svg || !legend) return;
-    drawLineChart(
-      svg,
-      {
-        throughput: history2.map((h) => ({ y: Number(h.tokPerSec || 0) })),
-        kv: history2.map((h) => ({ y: Number(h.kvSessions || 0) }))
-      },
-      { colors: { throughput: "#10b981", kv: "#06b6d4" }, minY: 0 }
-    );
+    const width = 800;
+    const height = 190;
+    const padL = 48;
+    const padR = 42;
+    const padT = 10;
+    const padB = 20;
+    const innerW = width - padL - padR;
+    const innerH = height - padT - padB;
+    const tokValues = history2.map((h) => Math.max(0, Number(h.tokPerSec || 0)));
+    const kvValues = history2.map((h) => Math.max(0, Math.round(Number(h.kvSessions || 0))));
+    const peakTok = tokValues.length ? Math.max(...tokValues) : 0;
+    const peakKv = kvValues.length ? Math.max(...kvValues) : 0;
+    const maxTok = Math.max(2, peakTok * 1.2);
+    const kvStep = Math.max(1, Math.ceil(Math.max(1, peakKv * 1.25) / 4));
+    const maxKv = kvStep * 4;
+    const grid = [];
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + innerH * i / 4;
+      const tokTick = maxTok - maxTok * i / 4;
+      const kvTick = maxKv - kvStep * i;
+      grid.push(`<line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" stroke="#1e293b" stroke-width="1" />`);
+      grid.push(`<text x="4" y="${y + 4}" fill="#10b981" font-size="10" font-family="var(--mono)">${tokTick.toFixed(1)}</text>`);
+      grid.push(`<text x="${width - 4}" y="${y + 4}" text-anchor="end" fill="#06b6d4" font-size="10" font-family="var(--mono)">${kvTick}</text>`);
+    }
+    const xScale = (idx, len) => padL + (len <= 1 ? 0 : idx / (len - 1) * innerW);
+    const yTok = (val) => padT + (maxTok - val) / maxTok * innerH;
+    const yKv = (val) => padT + (maxKv - val) / maxKv * innerH;
+    const shapes = [];
+    if (history2.length >= 2) {
+      const tokPath = tokValues.map((v, i) => `${i === 0 ? "M" : "L"}${xScale(i, tokValues.length)},${yTok(v)}`).join(" ");
+      const kvPath = kvValues.map((v, i) => `${i === 0 ? "M" : "L"}${xScale(i, kvValues.length)},${yKv(v)}`).join(" ");
+      shapes.push(`<path data-series="throughput" d="${tokPath}" fill="none" stroke="#10b981" stroke-width="2" />`);
+      shapes.push(`<path data-series="kv" d="${kvPath}" fill="none" stroke="#06b6d4" stroke-width="2" />`);
+    } else if (history2.length === 1) {
+      shapes.push(`<circle data-series="throughput" cx="${xScale(0, 1)}" cy="${yTok(tokValues[0] ?? 0)}" r="3" fill="#10b981" />`);
+      shapes.push(`<circle data-series="kv" cx="${xScale(0, 1)}" cy="${yKv(kvValues[0] ?? 0)}" r="3" fill="#06b6d4" />`);
+    }
+    svg.innerHTML = `<rect x="0" y="0" width="${width}" height="${height}" fill="#0b0f14" />${grid.join("")}${shapes.join("")}`;
     const latest = history2[history2.length - 1] ?? { tokPerSec: 0, kvSessions: 0 };
-    legend.innerHTML = `<span class="legend-item"><span class="legend-dot" style="background:#10b981"></span>throughput ${Number(latest.tokPerSec || 0).toFixed(2)} tok/s</span><span class="legend-item"><span class="legend-dot" style="background:#06b6d4"></span>kv sessions ${Number(latest.kvSessions || 0).toFixed(0)}</span>`;
+    legend.innerHTML = `<span class="legend-item"><span class="legend-dot" style="background:#10b981"></span>throughput ${Number(latest.tokPerSec || 0).toFixed(2)} tok/s (left)</span><span class="legend-item"><span class="legend-dot" style="background:#06b6d4"></span>kv sessions ${Math.round(Number(latest.kvSessions || 0))} (right)</span>`;
   }
   function labelsToText(labels, peerMap) {
     const parts = [];
@@ -512,11 +605,6 @@
     `;
     }).join("");
     metricsBodyEl2.innerHTML = rows || `<tr><td colspan="6">No metrics samples found</td></tr>`;
-  }
-
-  // src/chat/message-list.ts
-  function escapeHtml(s) {
-    return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
   // src/dashboard/corpus-table.ts
@@ -910,7 +998,9 @@
       metricValue(metrics, "harmony_verified_tokens_total") || status.verified_tokens_total || 0
     );
     const meanRtt = mean(
-      peers.map((p) => Number(p.rtt_ms)).filter((v) => Number.isFinite(v))
+      peers.filter(
+        (p) => p.is_local !== true && (!status.peer_id || p.peer_id !== status.peer_id) && p.rtt_ms !== null && p.rtt_ms !== void 0
+      ).map((p) => Number(p.rtt_ms)).filter((v) => Number.isFinite(v))
     );
     const kvSessions = Number(
       metricValue(metrics, "harmony_active_kv_sessions") || status.active_kv_sessions || 0
@@ -1003,6 +1093,7 @@
   }
 
   // src/dashboard/pipeline-topology.ts
+  var PEER_RATE_WINDOW_MS = 5e3;
   function shortPeer2(id) {
     return (id || "unknown").slice(0, 8);
   }
@@ -1195,16 +1286,47 @@
       });
     }
   }
-  function renderInspector(inspectorEl, peer) {
+  function isIntermediatePipelineStage(peer, totalLayers) {
+    const start = Number(peer.layer_range?.start || 0);
+    const end = Number(peer.layer_range?.end || 0);
+    const layerCount = Math.max(0, end - start);
+    return totalLayers > 0 && layerCount > 0 && end < totalLayers;
+  }
+  function computePeerRates(peerCounters2, peerId, nowTokens, nowSteps, nowAt) {
+    const prev = peerCounters2.get(peerId);
+    const points = prev?.history ? prev.history.slice() : prev ? [{ tokens: prev.tokens, steps: prev.steps ?? 0, at: prev.at }] : [];
+    const last = points[points.length - 1];
+    const isDuplicateClickRender = last !== void 0 && nowAt - last.at < 200 && nowTokens === last.tokens && nowSteps === last.steps;
+    if (!isDuplicateClickRender) {
+      points.push({ tokens: nowTokens, steps: nowSteps, at: nowAt });
+      while (points.length > 2 && points[0] && nowAt - points[0].at > PEER_RATE_WINDOW_MS) {
+        points.shift();
+      }
+    }
+    peerCounters2.set(peerId, { tokens: nowTokens, steps: nowSteps, at: nowAt, history: points });
+    const anchor = points[0];
+    const latest = points[points.length - 1];
+    if (!anchor || !latest || latest.at <= anchor.at) {
+      return { tokRate: 0, stepRate: 0 };
+    }
+    const dtSec = (latest.at - anchor.at) / 1e3;
+    return {
+      tokRate: Math.max(0, (latest.tokens - anchor.tokens) / dtSec),
+      stepRate: Math.max(0, (latest.steps - anchor.steps) / dtSec)
+    };
+  }
+  function renderInspector(inspectorEl, peer, totalLayers = 0) {
     if (!peer) {
       inspectorEl.textContent = "Select a stage or node card to inspect hardware, KV, and audit telemetry.";
       return;
     }
     const adapters = Array.isArray(peer.advertised_adapters) && peer.advertised_adapters.length ? peer.advertised_adapters.join(", ") : "none";
+    const intermediate = isIntermediatePipelineStage(peer, totalLayers);
+    const stageMetricsLine = intermediate ? `slice=[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) \xB7 forward_steps=${Number(peer.forward_steps || 0)} \xB7 forwarded=${Number(peer.forwarded_tokens || 0)} \xB7 stage=intermediate (activation pass)` : `slice=[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) \xB7 forward_steps=${Number(peer.forward_steps || 0)} \xB7 verified=${Number(peer.verified_tokens || 0)} \xB7 forwarded=${Number(peer.forwarded_tokens || 0)}`;
     inspectorEl.innerHTML = `
     <div><strong>Node ${escapeHtml(peer.peer_id)}</strong> (${escapeHtml(peer.health_status || "HEALTHY")})</div>
     <div>addr=${escapeHtml(peer.listen_addr || "local")} \xB7 role=${escapeHtml(peer.role || "Worker")} \xB7 spec=${escapeHtml(peer.specialization || "Balanced")} \xB7 mode=${escapeHtml(peer.execution_mode)}</div>
-    <div>slice=[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) \xB7 forward_steps=${Number(peer.forward_steps || 0)} \xB7 verified=${Number(peer.verified_tokens || 0)} \xB7 forwarded=${Number(peer.forwarded_tokens || 0)}</div>
+    <div>${stageMetricsLine}</div>
     <div>kv=${escapeHtml(peer.kv_quant_mode || "auto")} (${Number(peer.kv_compression_ratio || 1).toFixed(2)}x, saved=${Number(peer.kv_saved_bytes || 0)} B) \xB7 sessions=${Number(peer.active_sessions || 0)} \xB7 queue=${Number(peer.queue_depth || 0)}</div>
     <div>cpu=${Number(peer.cpu_load_pct || 0).toFixed(1)}% \xB7 ram=${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB \xB7 vram=${Number(peer.available_vram_mb || 0)} MB \xB7 audit_rate=${(Number(peer.audit_rate ?? 1) * 100).toFixed(1)}% \xB7 rag=${Number(peer.rag_documents || 0)}docs/${Number(peer.rag_chunks || 0)}ch \xB7 adapters=${escapeHtml(adapters)}</div>
   `;
@@ -1216,16 +1338,17 @@
       const layerCount = Math.max(0, end - start);
       const pct = totalLayers > 0 ? layerCount / totalLayers * 100 : 0;
       const nowTokens = Number(peer.verified_tokens || 0);
+      const nowSteps = Number(peer.forward_steps || 0);
       const nowAt = Date.now();
-      const prev = peerCounters2.get(peer.peer_id);
-      const rate = prev && nowAt > prev.at ? Math.max(0, (nowTokens - prev.tokens) * 1e3 / (nowAt - prev.at)) : 0;
-      peerCounters2.set(peer.peer_id, { tokens: nowTokens, at: nowAt });
+      const { tokRate, stepRate } = computePeerRates(peerCounters2, peer.peer_id, nowTokens, nowSteps, nowAt);
+      const intermediate = isIntermediatePipelineStage(peer, totalLayers);
       const hasGpu = Number(peer.available_vram_mb || 0) > 0;
       const computeBadge = hasGpu ? `GPU \xB7 ${(peer.available_vram_mb / 1024).toFixed(1)}G VRAM` : `CPU \xB7 ${(peer.available_ram_mb / 1024).toFixed(1)}G RAM`;
       const health = normalizeHealthStatus(peer.health_status);
       const sel = peer.peer_id === selectedPeerId2 ? "stage selected" : "stage";
       const stageLabel = layerCount > 0 ? `[${start}..${end})` : peer.role || "Edge";
       const rttLabel = peer.rtt_ms !== null && Number.isFinite(Number(peer.rtt_ms)) ? `${Number(peer.rtt_ms).toFixed(2)} ms` : "rtt n/a";
+      const telemetryLine = intermediate ? `fwd=${nowSteps} \xB7 q=${Number(peer.queue_depth || 0)} \xB7 ${stepRate.toFixed(1)} steps/s` : `fwd=${nowSteps} \xB7 verified=${Math.floor(nowTokens)} \xB7 q=${Number(peer.queue_depth || 0)} \xB7 ${tokRate.toFixed(1)} tok/s`;
       return `
         <div class="${sel}" data-peer-id="${escapeHtml(peer.peer_id)}">
           <div class="stage-head">
@@ -1237,7 +1360,7 @@
             <span class="pill ${classForRtt(peer.rtt_ms)}">${rttLabel}</span>
           </div>
           <div class="stage-meter"><div class="stage-fill" style="width:${Math.max(4, Math.min(100, pct))}%"></div></div>
-          <div class="mono">fwd=${Number(peer.forward_steps || 0)} \xB7 verified=${Math.floor(nowTokens)} \xB7 q=${Number(peer.queue_depth || 0)} \xB7 ${rate.toFixed(1)} tok/s</div>
+          <div class="mono">${telemetryLine}</div>
         </div>
       `;
     }).join("");
@@ -1298,7 +1421,7 @@
       });
     }
     const inspected = peers.find((p) => p.peer_id === selectedPeerId2) ?? peers[0] ?? null;
-    renderInspector(inspectorEl, inspected);
+    renderInspector(inspectorEl, inspected, totalLayers);
   }
 
   // src/dashboard/setup-wizard.ts
@@ -1843,23 +1966,25 @@
       metricValue(metrics, "harmony_verified_tokens_total") || status.verified_tokens_total || 0
     );
     const now = Date.now();
-    const prev = history[history.length - 1];
-    let throughputToks = Number(
+    const backendToks = Number(
       status.tokens_per_second || metricValue(metrics, "harmony_tokens_per_second") || 0
     );
-    if (prev) {
-      const dt = (now - prev.at) / 1e3;
-      if (dt > 0) throughputToks = Math.max(0, (totalVerified - prev.totalVerified) / dt);
-    }
+    const throughputToks = computeRollingThroughputToks(history, now, totalVerified, backendToks);
     const kvSessions = Number(
       metricValue(metrics, "harmony_active_kv_sessions") || status.active_kv_sessions || 0
     );
     const rttByPeer = {};
     for (const s of metrics.samples) {
-      if (s.name === "harmony_peer_rtt_ms" && s.labels.peer_id) rttByPeer[s.labels.peer_id] = Number(s.value);
+      if (s.name === "harmony_peer_rtt_ms" && s.labels.peer_id) {
+        const peer = peerMap.get(s.labels.peer_id);
+        if (peer && isLocalInProcessPeer(peer, status)) continue;
+        if (status.peer_id && s.labels.peer_id === status.peer_id) continue;
+        rttByPeer[s.labels.peer_id] = Number(s.value);
+      }
     }
     for (const p of status.peers || []) {
-      if (!Object.prototype.hasOwnProperty.call(rttByPeer, p.peer_id) && p.rtt_ms !== null && Number.isFinite(Number(p.rtt_ms))) {
+      if (isLocalInProcessPeer(p, status)) continue;
+      if (!Object.prototype.hasOwnProperty.call(rttByPeer, p.peer_id) && p.rtt_ms !== null && p.rtt_ms !== void 0 && Number.isFinite(Number(p.rtt_ms))) {
         rttByPeer[p.peer_id] = Number(p.rtt_ms);
       }
     }

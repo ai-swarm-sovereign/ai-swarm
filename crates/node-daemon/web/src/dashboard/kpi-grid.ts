@@ -62,7 +62,16 @@ export function updateKpis(
     metricValue(metrics, "harmony_verified_tokens_total") || status.verified_tokens_total || 0,
   );
   const meanRtt = mean(
-    peers.map((p: PeerDetail) => Number(p.rtt_ms)).filter((v) => Number.isFinite(v)),
+    peers
+      .filter(
+        (p: PeerDetail) =>
+          p.is_local !== true &&
+          (!status.peer_id || p.peer_id !== status.peer_id) &&
+          p.rtt_ms !== null &&
+          p.rtt_ms !== undefined,
+      )
+      .map((p: PeerDetail) => Number(p.rtt_ms))
+      .filter((v) => Number.isFinite(v)),
   );
   const kvSessions = Number(
     metricValue(metrics, "harmony_active_kv_sessions") || status.active_kv_sessions || 0,

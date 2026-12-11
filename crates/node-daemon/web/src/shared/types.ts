@@ -25,6 +25,7 @@ export interface StageInfo {
 
 export interface PeerDetail {
   peer_id: string;
+  is_local?: boolean;
   listen_addr: string;
   host_ip: string;
   role: string;

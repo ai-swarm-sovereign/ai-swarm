@@ -316,6 +316,7 @@ pub(super) async fn status(
             };
             json!({
                 "peer_id": p.peer_id,
+                "is_local": p.peer_id == state.local_peer_id,
                 "listen_addr": p.listen_addr,
                 "host_ip": host_ip,
                 "role": format!("{:?}", info.role),
@@ -357,6 +358,7 @@ pub(super) async fn status(
         if !infos.iter().any(|i| i.capability.peer_id == q_id) {
             peer_details.push(json!({
                 "peer_id": q_id,
+                "is_local": false,
                 "listen_addr": "",
                 "host_ip": "quarantined",
                 "role": "Quarantined",

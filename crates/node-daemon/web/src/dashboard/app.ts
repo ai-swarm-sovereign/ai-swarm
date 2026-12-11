@@ -7,7 +7,14 @@ import {
 } from "../shared/api-client.js";
 import type { PeerDetail } from "../shared/types.js";
 import { AuthModalController } from "./auth-modal.js";
-import { renderMetricsTable, type TelemetryHistoryPoint, updateRttChart, updateThroughputChart } from "./charts.js";
+import {
+  computeRollingThroughputToks,
+  isLocalInProcessPeer,
+  renderMetricsTable,
+  type TelemetryHistoryPoint,
+  updateRttChart,
+  updateThroughputChart,
+} from "./charts.js";
 import { refreshCorpusTable } from "./corpus-table.js";
 import { CredentialsController } from "./credentials-panel.js";
 import { metricValue, type ParsedPrometheus, updateKpis } from "./kpi-grid.js";
@@ -101,25 +108,28 @@ async function pollOnce(): Promise<void> {
     metricValue(metrics, "harmony_verified_tokens_total") || status.verified_tokens_total || 0,
   );
   const now = Date.now();
-  const prev = history[history.length - 1];
-  let throughputToks = Number(
+  const backendToks = Number(
     status.tokens_per_second || metricValue(metrics, "harmony_tokens_per_second") || 0,
   );
-  if (prev) {
-    const dt = (now - prev.at) / 1000;
-    if (dt > 0) throughputToks = Math.max(0, (totalVerified - prev.totalVerified) / dt);
-  }
+  const throughputToks = computeRollingThroughputToks(history, now, totalVerified, backendToks);
   const kvSessions = Number(
     metricValue(metrics, "harmony_active_kv_sessions") || status.active_kv_sessions || 0,
   );
   const rttByPeer: Record<string, number> = {};
   for (const s of metrics.samples) {
-    if (s.name === "harmony_peer_rtt_ms" && s.labels.peer_id) rttByPeer[s.labels.peer_id] = Number(s.value);
+    if (s.name === "harmony_peer_rtt_ms" && s.labels.peer_id) {
+      const peer = peerMap.get(s.labels.peer_id);
+      if (peer && isLocalInProcessPeer(peer, status)) continue;
+      if (status.peer_id && s.labels.peer_id === status.peer_id) continue;
+      rttByPeer[s.labels.peer_id] = Number(s.value);
+    }
   }
   for (const p of status.peers || []) {
+    if (isLocalInProcessPeer(p, status)) continue;
     if (
       !Object.prototype.hasOwnProperty.call(rttByPeer, p.peer_id) &&
       p.rtt_ms !== null &&
+      p.rtt_ms !== undefined &&
       Number.isFinite(Number(p.rtt_ms))
     ) {
       rttByPeer[p.peer_id] = Number(p.rtt_ms);

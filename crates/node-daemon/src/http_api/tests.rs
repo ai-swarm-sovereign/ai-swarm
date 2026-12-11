@@ -1761,3 +1761,61 @@ fn extract_host_ip_normalizes_wildcard_and_loopback_addresses() {
     assert_eq!(extract_host_ip("[2001:db8::1]:7777"), "2001:db8::1");
     assert_eq!(extract_host_ip(""), "unknown");
 }
+
+#[tokio::test]
+async fn test_status_marks_is_local_and_throughput_smooths_across_concurrent_polls() {
+    let state = test_state(None).await;
+
+    let mut remote_cap = peer("remote-worker", Some(8));
+    remote_cap.layer_range = LayerRange { start: 4, end: 8 };
+    remote_cap.vocab_fingerprint = 1;
+    state
+        .net
+        .registry()
+        .register(
+            "remote-worker",
+            protocol::PeerRegister {
+                capability: remote_cap,
+                role: protocol::NodeRole::ComputeWorker,
+                load: protocol::LoadMetrics::default(),
+                knowledge: None,
+                admission: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 0,
+            },
+        )
+        .unwrap();
+
+    let status_resp = status(
+        State(state.clone()),
+        "/v1/swarm/status?format=json".parse().unwrap(),
+        accepts("application/json"),
+    )
+    .await;
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let body = response_json(status_resp).await;
+    let peers = body["peers"].as_array().expect("peers array");
+    let local_entry = peers
+        .iter()
+        .find(|p| p["peer_id"].as_str() == Some(state.local_peer_id.as_str()))
+        .expect("local peer entry");
+    let remote_entry = peers
+        .iter()
+        .find(|p| p["peer_id"].as_str() == Some("remote-worker"))
+        .expect("remote peer entry");
+    assert_eq!(local_entry["is_local"].as_bool(), Some(true));
+    assert_eq!(remote_entry["is_local"].as_bool(), Some(false));
+
+    // Rolling throughput window must not reset to 0.0 on back-to-back status/metrics calls.
+    let _ = state.update_tokens_per_second(0).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let rate_first = state.update_tokens_per_second(20).await;
+    assert!(rate_first > 0.0, "expected positive rate, got {rate_first}");
+    let rate_immediate_followup = state.update_tokens_per_second(20).await;
+    assert!(
+        (rate_immediate_followup - rate_first).abs() < 1e-6,
+        "concurrent poll must preserve smoothed throughput: {rate_first} vs {rate_immediate_followup}"
+    );
+
+    state.net.shutdown().await;
+}
