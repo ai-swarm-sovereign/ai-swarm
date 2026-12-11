@@ -179,13 +179,14 @@ impl Orchestrator {
         if let Some(layers) = assigned {
             let early_exit_enabled = self.config.early_exit_threshold < 1.0;
             if let Some(repo_id) = &self.config.hf_model {
-                let cache_dir = hf_fetch::fetch_slice_artifacts_with_p2p(
+                let cache_dir = hf_fetch::fetch_slice_artifacts_with_p2p_and_air_gapped(
                     repo_id,
                     self.config.hf_cache_dir.as_deref(),
                     layers,
                     self.total_layers,
                     early_exit_enabled,
                     self.config.p2p_weights.then_some(self.net.as_ref()),
+                    self.config.air_gapped,
                 )
                 .await
                 .with_context(|| {

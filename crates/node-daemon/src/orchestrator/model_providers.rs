@@ -104,6 +104,14 @@ pub struct LocalMirrorProvider {
     base_url: String,
 }
 
+impl LocalMirrorProvider {
+    /// True when the configured mirror points to a local filesystem directory rather than HTTP(S).
+    pub fn is_local_filesystem(&self) -> bool {
+        let lower = self.base_url.trim().to_ascii_lowercase();
+        !lower.starts_with("http://") && !lower.starts_with("https://")
+    }
+}
+
 impl Default for LocalMirrorProvider {
     fn default() -> Self {
         let base_url = std::env::var("HARMONY_LOCAL_MIRROR")
@@ -272,6 +280,13 @@ impl Default for ProviderRegistry {
 }
 
 impl ProviderRegistry {
+    /// Construct a registry with all built-in provider definitions and zero enabled providers.
+    pub fn empty() -> Self {
+        let mut registry = Self::default();
+        registry.enabled_ids.clear();
+        registry
+    }
+
     /// Construct a registry enabling only the given trusted provider IDs.
     pub fn with_trusted_providers<I, S>(trusted: I) -> Result<Self>
     where
@@ -285,6 +300,7 @@ impl ProviderRegistry {
             .filter(|s| !s.is_empty())
             .collect();
         if normalized.is_empty() {
+            registry.enabled_ids.clear();
             return Ok(registry);
         }
         let valid: Vec<&str> = registry.providers.keys().map(String::as_str).collect();

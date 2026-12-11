@@ -14,6 +14,8 @@ const TRACKED_ENV_VARS: &[&str] = &[
     "HARMONY_ALLOW_UNAUTHENTICATED_SWARM",
     "HARMONY_HTTP_TLS_CERT",
     "HARMONY_HTTP_TLS_KEY",
+    "HARMONY_AIR_GAPPED",
+    "HARMONY_LOCAL_MIRROR",
     "AI_SWARM_API_KEY",
     "AI_SWARM_CLUSTER_SECRET",
 ];
@@ -1026,4 +1028,54 @@ fn invite_subcommand_and_expiring_join_uri_parse_cleanly() {
         joined_cfg.bootstrap_peers,
         vec![format!("{peer}@10.0.0.5:7779")]
     );
+}
+
+#[test]
+fn air_gapped_flag_and_env_disable_lan_and_remote_providers() {
+    let _env = EnvGuard::acquire();
+    let defaults: Config = parse(&["serve"]).unwrap().into();
+    assert!(!defaults.air_gapped);
+    assert_eq!(defaults.trusted_providers, vec!["huggingface".to_string()]);
+
+    let cli_air: Config = parse(&["--air-gapped", "serve"]).unwrap().into();
+    assert!(cli_air.air_gapped);
+    assert!(!cli_air.lan_discovery);
+    assert!(cli_air.trusted_providers.is_empty());
+
+    assert!(
+        parse(&["--air-gapped", "--lan-discovery", "serve"]).is_err(),
+        "--air-gapped must conflict with --lan-discovery"
+    );
+
+    let local_mirror_cfg: Config = parse(&[
+        "--air-gapped",
+        "--trusted-providers",
+        "huggingface,local-mirror,ollama",
+        "serve",
+    ])
+    .unwrap()
+    .into();
+    assert_eq!(
+        local_mirror_cfg.trusted_providers,
+        vec!["local-mirror".to_string()]
+    );
+
+    std::env::set_var("HARMONY_LOCAL_MIRROR", "https://mirror.corp/models");
+    let http_mirror_stripped: Config = parse(&[
+        "--air-gapped",
+        "--trusted-providers",
+        "local-mirror",
+        "serve",
+    ])
+    .unwrap()
+    .into();
+    std::env::remove_var("HARMONY_LOCAL_MIRROR");
+    assert!(http_mirror_stripped.trusted_providers.is_empty());
+
+    std::env::set_var("HARMONY_AIR_GAPPED", "1");
+    let env_air: Config = parse(&["serve"]).unwrap().into();
+    std::env::remove_var("HARMONY_AIR_GAPPED");
+    assert!(env_air.air_gapped);
+    assert!(!env_air.lan_discovery);
+    assert!(env_air.trusted_providers.is_empty());
 }

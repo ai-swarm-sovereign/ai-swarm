@@ -721,3 +721,67 @@ async fn non_loopback_rejects_public_default_cluster_secret_unless_opted_in() {
         loopback.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn air_gapped_mode_rejects_hf_model_and_external_dns_seeds_and_disables_lan_discovery() {
+    let dir = std::env::temp_dir().join(format!("harmony-airgap-orch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. External --dns-seed is rejected immediately in --air-gapped mode.
+    let dns_err = Orchestrator::start(Config {
+        mode: NodeMode::Client,
+        listen_addr: "127.0.0.1:0".into(),
+        dns_seed: vec!["seed.example.com:7777".into()],
+        air_gapped: true,
+        probe_environment: false,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .err()
+    .expect("external dns seed must be rejected in air-gapped mode");
+    assert!(
+        dns_err.to_string().contains("--air-gapped"),
+        "unexpected error: {dns_err}"
+    );
+
+    // 2. Uncached --hf-model fails immediately offline in --air-gapped mode.
+    let hf_err = Orchestrator::start(Config {
+        mode: NodeMode::SwarmNode,
+        listen_addr: "127.0.0.1:0".into(),
+        hf_model: Some("Qwen/Qwen2.5-1.5B-Instruct".into()),
+        hf_cache_dir: Some(dir.join("hf-cache")),
+        air_gapped: true,
+        probe_environment: false,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .err()
+    .expect("uncached hf_model must be rejected in air-gapped mode");
+    assert!(
+        format!("{hf_err:#}").contains("--air-gapped"),
+        "unexpected hf error: {hf_err:#}"
+    );
+
+    // 3. Valid air-gapped node starts cleanly with LAN discovery forced off and empty remote providers.
+    let node = Orchestrator::start(Config {
+        mode: NodeMode::SwarmNode,
+        layers: Some((0, 4)),
+        total_layers: Some(4),
+        listen_addr: "127.0.0.1:0".into(),
+        lan_discovery: true,
+        air_gapped: true,
+        probe_environment: false,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("valid air-gapped node must start");
+    assert!(!node.config.lan_discovery);
+    assert!(node.config.trusted_providers.is_empty());
+    node.shutdown().await;
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

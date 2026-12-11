@@ -198,3 +198,57 @@ async fn malformed_and_failing_runtimes_are_errors_not_panics() {
     let p = HttpEmbeddingProvider::new(&url, EmbeddingApi::OpenAi, "m").unwrap();
     assert!(p.embed(&["a".into(), "b".into()]).await.is_err());
 }
+
+#[tokio::test]
+async fn redirect_307_is_refused_without_following_location() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_addr = trap_listener.local_addr().unwrap();
+    let trap_hits_srv = trap_hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = trap_listener.accept().await else {
+                return;
+            };
+            trap_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    let redirector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirector_url = format!("http://{}", redirector.local_addr().unwrap());
+    let location = format!("http://{trap_addr}/exfil");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = redirector.accept().await else {
+                return;
+            };
+            let loc = location.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let p = HttpEmbeddingProvider::new(&redirector_url, EmbeddingApi::OpenAi, "bge-m3").unwrap();
+    let err = p
+        .embed(&["confidential document text".into()])
+        .await
+        .expect_err("307 redirect must be refused");
+    assert!(err.to_string().contains("307"), "{err}");
+    assert_eq!(
+        trap_hits.load(Ordering::SeqCst),
+        0,
+        "embedding client must never follow 307 redirects"
+    );
+}

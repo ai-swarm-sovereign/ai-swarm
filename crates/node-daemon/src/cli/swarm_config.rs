@@ -376,6 +376,8 @@ pub struct SavedSwarmConfig {
     pub resource_preset: WizardResourcePreset,
     pub contribute_ram_gb: f64,
     pub contribute_vram_gb: f64,
+    #[serde(default)]
+    pub air_gapped: bool,
     pub updated_at_unix_ms: u64,
 }
 
@@ -431,13 +433,24 @@ pub fn sync_node_profile_from_saved(
         WizardResourcePreset::Balanced | WizardResourcePreset::Custom => ResourcePreset::Balanced,
         WizardResourcePreset::Maximum => ResourcePreset::Dedicated,
     };
+    let (provider_id, trusted_providers) = if cfg.air_gapped {
+        match &cfg.model_source {
+            ModelSourceConfig::Local { .. } => (
+                "local-mirror".to_string(),
+                crate::cli::config::sanitize_air_gapped_providers(&["local-mirror".to_string()]),
+            ),
+            ModelSourceConfig::HuggingFace { .. } => ("huggingface".to_string(), Vec::new()),
+        }
+    } else {
+        ("huggingface".to_string(), vec!["huggingface".to_string()])
+    };
     let profile = NodeProfile {
         schema_version: 1,
         updated_at_unix_ms: cfg.updated_at_unix_ms,
         workload: WorkloadKind::AllRounder,
         preset,
         selected_model_id,
-        provider_id: "huggingface".to_string(),
+        provider_id,
         repo_id,
         contribute_ram_gb: cfg.contribute_ram_gb,
         contribute_vram_gb: cfg.contribute_vram_gb,
@@ -445,7 +458,7 @@ pub fn sync_node_profile_from_saved(
         layers: Some(cfg.layers.clone()),
         rag_max_context_tokens: 1500,
         max_knowledge_gb: 2.0,
-        trusted_providers: vec!["huggingface".to_string()],
+        trusted_providers,
         api_token: None,
         cluster_secret: None,
         credentials_revealed: None,
@@ -518,6 +531,12 @@ pub fn build_runtime_config(saved: &SavedSwarmConfig, base_args: &CliArgs) -> Re
                 cfg.auto_assign_layers = false;
             }
         }
+    }
+    if saved.air_gapped || cfg.air_gapped {
+        cfg.air_gapped = true;
+        cfg.lan_discovery = false;
+        cfg.trusted_providers =
+            crate::cli::config::sanitize_air_gapped_providers(&cfg.trusted_providers);
     }
     Ok(cfg)
 }

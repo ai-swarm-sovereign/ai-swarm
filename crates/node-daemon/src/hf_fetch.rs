@@ -24,7 +24,22 @@ pub async fn prepare_model_metadata(
     repo_id: &str,
     cache_root: Option<&Path>,
 ) -> Result<HfModelMetadata> {
-    prepare_model_metadata_with_base(repo_id, cache_root, HF_BASE_URL).await
+    prepare_model_metadata_with_air_gapped(
+        repo_id,
+        cache_root,
+        crate::cli::config::env_flag_is_true("HARMONY_AIR_GAPPED"),
+    )
+    .await
+}
+
+/// Prepare model metadata while explicitly enforcing `--air-gapped` offline mode.
+pub async fn prepare_model_metadata_with_air_gapped(
+    repo_id: &str,
+    cache_root: Option<&Path>,
+    air_gapped: bool,
+) -> Result<HfModelMetadata> {
+    prepare_model_metadata_with_base_and_air_gapped(repo_id, cache_root, HF_BASE_URL, air_gapped)
+        .await
 }
 
 pub async fn fetch_slice_artifacts(
@@ -33,8 +48,17 @@ pub async fn fetch_slice_artifacts(
     range: LayerRange,
     total_layers: u16,
 ) -> Result<PathBuf> {
-    fetch_slice_artifacts_with_base(repo_id, cache_root, range, total_layers, HF_BASE_URL, false)
-        .await
+    fetch_slice_artifacts_with_p2p_and_base_and_air_gapped(
+        repo_id,
+        cache_root,
+        range,
+        total_layers,
+        HF_BASE_URL,
+        false,
+        None,
+        crate::cli::config::env_flag_is_true("HARMONY_AIR_GAPPED"),
+    )
+    .await
 }
 
 /// Fetch slice artifacts, also downloading `model.norm.weight` / `lm_head.weight`
@@ -46,13 +70,15 @@ pub async fn fetch_slice_artifacts_for_early_exit(
     total_layers: u16,
     early_exit_enabled: bool,
 ) -> Result<PathBuf> {
-    fetch_slice_artifacts_with_base(
+    fetch_slice_artifacts_with_p2p_and_base_and_air_gapped(
         repo_id,
         cache_root,
         range,
         total_layers,
         HF_BASE_URL,
         early_exit_enabled,
+        None,
+        crate::cli::config::env_flag_is_true("HARMONY_AIR_GAPPED"),
     )
     .await
 }
@@ -67,7 +93,29 @@ pub async fn fetch_slice_artifacts_with_p2p(
     early_exit_enabled: bool,
     p2p_net: Option<&control_plane::ControlPlaneNetwork>,
 ) -> Result<PathBuf> {
-    fetch_slice_artifacts_with_p2p_and_base(
+    fetch_slice_artifacts_with_p2p_and_air_gapped(
+        repo_id,
+        cache_root,
+        range,
+        total_layers,
+        early_exit_enabled,
+        p2p_net,
+        crate::cli::config::env_flag_is_true("HARMONY_AIR_GAPPED"),
+    )
+    .await
+}
+
+/// Fetch slice artifacts with P2P weight swarming and explicit `--air-gapped` enforcement.
+pub async fn fetch_slice_artifacts_with_p2p_and_air_gapped(
+    repo_id: &str,
+    cache_root: Option<&Path>,
+    range: LayerRange,
+    total_layers: u16,
+    early_exit_enabled: bool,
+    p2p_net: Option<&control_plane::ControlPlaneNetwork>,
+    air_gapped: bool,
+) -> Result<PathBuf> {
+    fetch_slice_artifacts_with_p2p_and_base_and_air_gapped(
         repo_id,
         cache_root,
         range,
@@ -75,24 +123,46 @@ pub async fn fetch_slice_artifacts_with_p2p(
         HF_BASE_URL,
         early_exit_enabled,
         p2p_net,
+        air_gapped,
     )
     .await
 }
 
+#[cfg(test)]
 async fn prepare_model_metadata_with_base(
     repo_id: &str,
     cache_root: Option<&Path>,
     base_url: &str,
 ) -> Result<HfModelMetadata> {
+    prepare_model_metadata_with_base_and_air_gapped(repo_id, cache_root, base_url, false).await
+}
+
+async fn prepare_model_metadata_with_base_and_air_gapped(
+    repo_id: &str,
+    cache_root: Option<&Path>,
+    base_url: &str,
+    air_gapped: bool,
+) -> Result<HfModelMetadata> {
     validate_repo_id(repo_id)?;
     let cache_dir = model_cache_dir(repo_id, cache_root)?;
-    let client = reqwest::Client::new();
+    let client = if air_gapped {
+        None
+    } else {
+        Some(build_hf_client()?)
+    };
 
-    download_if_missing(&client, base_url, repo_id, "config.json", &cache_dir, false)
-        .await
-        .context("downloading config.json")?;
     download_if_missing(
-        &client,
+        client.as_ref(),
+        base_url,
+        repo_id,
+        "config.json",
+        &cache_dir,
+        false,
+    )
+    .await
+    .context("downloading config.json")?;
+    download_if_missing(
+        client.as_ref(),
         base_url,
         repo_id,
         "tokenizer.json",
@@ -102,7 +172,7 @@ async fn prepare_model_metadata_with_base(
     .await
     .context("downloading tokenizer.json")?;
     let has_index = download_if_missing(
-        &client,
+        client.as_ref(),
         base_url,
         repo_id,
         "model.safetensors.index.json",
@@ -126,6 +196,7 @@ async fn prepare_model_metadata_with_base(
     })
 }
 
+#[cfg(test)]
 async fn fetch_slice_artifacts_with_base(
     repo_id: &str,
     cache_root: Option<&Path>,
@@ -134,7 +205,7 @@ async fn fetch_slice_artifacts_with_base(
     base_url: &str,
     include_exit_head: bool,
 ) -> Result<PathBuf> {
-    fetch_slice_artifacts_with_p2p_and_base(
+    fetch_slice_artifacts_with_p2p_and_base_and_air_gapped(
         repo_id,
         cache_root,
         range,
@@ -142,11 +213,13 @@ async fn fetch_slice_artifacts_with_base(
         base_url,
         include_exit_head,
         None,
+        false,
     )
     .await
 }
 
-async fn fetch_slice_artifacts_with_p2p_and_base(
+#[allow(clippy::too_many_arguments)]
+async fn fetch_slice_artifacts_with_p2p_and_base_and_air_gapped(
     repo_id: &str,
     cache_root: Option<&Path>,
     range: LayerRange,
@@ -154,14 +227,21 @@ async fn fetch_slice_artifacts_with_p2p_and_base(
     base_url: &str,
     include_exit_head: bool,
     p2p_net: Option<&control_plane::ControlPlaneNetwork>,
+    air_gapped: bool,
 ) -> Result<PathBuf> {
     validate_repo_id(repo_id)?;
     if !range.is_valid() {
         bail!("invalid layer range {}..{}", range.start, range.end);
     }
 
-    let metadata = prepare_model_metadata_with_base(repo_id, cache_root, base_url).await?;
-    let client = reqwest::Client::new();
+    let metadata =
+        prepare_model_metadata_with_base_and_air_gapped(repo_id, cache_root, base_url, air_gapped)
+            .await?;
+    let client = if air_gapped {
+        None
+    } else {
+        Some(build_hf_client()?)
+    };
 
     let shards = if metadata.has_index {
         let index_path = metadata.cache_dir.join("model.safetensors.index.json");
@@ -194,7 +274,7 @@ async fn fetch_slice_artifacts_with_p2p_and_base(
             };
             if !fetched_p2p {
                 download_if_missing(
-                    &client,
+                    client.as_ref(),
                     base_url,
                     repo_id,
                     &shard,
@@ -338,6 +418,48 @@ fn is_allowed_artifact_rel_path(rel_path: &str) -> bool {
     ) || control_plane::is_valid_shard_name(rel_path)
 }
 
+/// Return `true` when `url` is an HTTPS Hugging Face Hub or CDN/LFS/Xet redirect target.
+pub(crate) fn is_allowed_hf_redirect_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host = raw_host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    host == "huggingface.co"
+        || host.ends_with(".huggingface.co")
+        || host == "hf.co"
+        || host.ends_with(".hf.co")
+}
+
+pub(crate) fn build_hf_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many Hugging Face redirects");
+            }
+            if is_allowed_hf_redirect_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                let msg = format!(
+                    "blocked Hugging Face redirect to disallowed target {}://{}",
+                    attempt.url().scheme(),
+                    attempt.url().host_str().unwrap_or("<unknown>")
+                );
+                attempt.error(msg)
+            }
+        }))
+        .build()
+        .context("building Hugging Face HTTP client")
+}
+
 fn hf_url(base: &str, repo_id: &str, rel_path: &str) -> String {
     format!(
         "{}/{}/resolve/main/{}",
@@ -348,7 +470,7 @@ fn hf_url(base: &str, repo_id: &str, rel_path: &str) -> String {
 }
 
 async fn download_if_missing(
-    client: &reqwest::Client,
+    client: Option<&reqwest::Client>,
     base_url: &str,
     repo_id: &str,
     rel_path: &str,
@@ -366,6 +488,20 @@ async fn download_if_missing(
     {
         return Ok(true);
     }
+
+    let Some(client) = client else {
+        if optional
+            && rel_path == "model.safetensors.index.json"
+            && tokio::fs::try_exists(cache_dir.join("model.safetensors"))
+                .await
+                .unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        bail!(
+            "--air-gapped mode blocks outbound Hugging Face HTTP download for '{repo_id}/{rel_path}'; pre-populate --hf-cache-dir or pass --candle-model"
+        );
+    };
 
     let url = hf_url(base_url, repo_id, rel_path);
     let response = client

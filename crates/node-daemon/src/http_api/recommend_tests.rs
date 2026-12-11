@@ -260,3 +260,57 @@ async fn test_post_profile_wires_model_total_layers_and_weight_into_customized_c
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_air_gapped_recommend_and_profile_block_remote_providers() {
+    let dir = temp_data_dir("airgap");
+    let state = test_state(None)
+        .await
+        .with_onboarding_options(
+            dir.clone(),
+            vec!["huggingface".into()],
+            "127.0.0.1:8787".into(),
+        )
+        .with_air_gapped(true);
+
+    let rec_resp = get_swarm_recommend(
+        State(state.clone()),
+        None,
+        "/v1/swarm/recommend?workload=coding"
+            .parse::<Uri>()
+            .unwrap(),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(rec_resp.status(), StatusCode::OK);
+    let rec_body = to_bytes(rec_resp.into_body(), usize::MAX).await.unwrap();
+    let rec: SetupRecommendation = serde_json::from_slice(&rec_body).unwrap();
+    assert!(
+        rec.recommended_models.is_empty(),
+        "air-gapped default state must not recommend huggingface models"
+    );
+
+    let save_hf = post_swarm_profile(
+        State(state),
+        None,
+        HeaderMap::new(),
+        Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "workload": "coding",
+                "preset": "balanced",
+                "selected_model_id": "qwen2.5-coder-7b",
+                "contribute_ram_gb": 8.0,
+                "contribute_vram_gb": 0.0,
+                "rayon_num_threads": 4,
+                "layers": "auto",
+                "rag_max_context_tokens": 2048,
+                "trusted_providers": ["huggingface"]
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(save_hf.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

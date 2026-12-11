@@ -113,6 +113,7 @@ pub struct HttpApiState {
     a2a_tasks: Arc<A2aTaskStore>,
     data_dir: std::path::PathBuf,
     trusted_providers: Vec<String>,
+    pub(super) air_gapped: bool,
     http_listen_addr: String,
     pub(super) http_tls_enabled: bool,
     pub(super) allow_remote_credential_reveal: bool,
@@ -286,10 +287,21 @@ impl HttpApiState {
             a2a_tasks: Arc::new(A2aTaskStore::new()),
             data_dir: resolve_data_dir(None),
             trusted_providers: vec!["huggingface".to_string()],
+            air_gapped: false,
             http_listen_addr: "127.0.0.1:8787".to_string(),
             http_tls_enabled: false,
             allow_remote_credential_reveal: false,
         }
+    }
+
+    /// Configure strict `--air-gapped` mode on the HTTP gateway state.
+    pub fn with_air_gapped(mut self, air_gapped: bool) -> Self {
+        self.air_gapped = air_gapped;
+        if air_gapped {
+            self.trusted_providers =
+                crate::cli::config::sanitize_air_gapped_providers(&self.trusted_providers);
+        }
+        self
     }
 
     /// Configure persistent data directory, trusted model providers, and advertised HTTP address for onboarding endpoints.
@@ -300,9 +312,11 @@ impl HttpApiState {
         http_listen_addr: String,
     ) -> Self {
         self.data_dir = data_dir;
-        if !trusted_providers.is_empty() {
-            self.trusted_providers = trusted_providers;
-        }
+        self.trusted_providers = if self.air_gapped {
+            crate::cli::config::sanitize_air_gapped_providers(&trusted_providers)
+        } else {
+            trusted_providers
+        };
         if !http_listen_addr.trim().is_empty() {
             self.http_listen_addr = http_listen_addr;
         }

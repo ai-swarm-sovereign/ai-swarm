@@ -127,6 +127,7 @@ impl HttpEmbeddingProvider {
     pub fn new(base_url: &str, api: EmbeddingApi, model: impl Into<String>) -> Result<Self> {
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(4)

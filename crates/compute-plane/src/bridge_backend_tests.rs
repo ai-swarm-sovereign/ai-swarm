@@ -411,3 +411,69 @@ async fn http_errors_surface_as_errors() {
         Err(BridgeError::Request(_))
     ));
 }
+
+#[tokio::test]
+async fn redirect_307_is_refused_without_following_location() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_addr = trap_listener.local_addr().unwrap();
+    let trap_hits_srv = trap_hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = trap_listener.accept().await else {
+                return;
+            };
+            trap_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        }
+    });
+
+    let redirector = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirector_url = format!("http://{}", redirector.local_addr().unwrap());
+    let location = format!("http://{trap_addr}/exfil");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = redirector.accept().await else {
+                return;
+            };
+            let loc = location.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first_line = head.lines().next().unwrap_or("");
+                let resp = if first_line.starts_with("GET /api/tags ") {
+                    let body = r#"{"models":[{"name":"llama3.2:3b"}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let bridge = LocalAiBridgeBackend::connect(BridgeConfig::new(&redirector_url, 32))
+        .await
+        .unwrap();
+    let err = bridge
+        .draft_text("sensitive prompt", 5)
+        .await
+        .expect_err("307 redirect must fail");
+    assert!(matches!(err, BridgeError::Request(_)), "{err:?}");
+    assert_eq!(
+        trap_hits.load(Ordering::SeqCst),
+        0,
+        "bridge must never follow 307 redirects to external targets"
+    );
+}

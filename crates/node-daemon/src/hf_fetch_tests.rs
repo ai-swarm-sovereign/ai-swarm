@@ -369,3 +369,153 @@ async fn fetch_and_prepare_reject_traversal_repo_ids_and_malicious_weight_map() 
     server.abort();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn air_gapped_rejects_uncached_hf_fetch_before_any_http_request() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = hits.clone();
+    let app = Router::new().route(
+        "/{*path}",
+        get(move || {
+            let hits = hits_srv.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, Vec::<u8>::new())
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let root = temp_dir("hf-air-gapped");
+    std::fs::create_dir_all(&root).unwrap();
+    let base = format!("http://{addr}");
+
+    let err = prepare_model_metadata_with_base_and_air_gapped(
+        "Qwen/Qwen2.5-1.5B-Instruct",
+        Some(&root),
+        &base,
+        true,
+    )
+    .await
+    .expect_err("air-gapped mode must reject uncached HF metadata fetch");
+    assert!(
+        format!("{err:#}").contains("--air-gapped"),
+        "expected clear offline error, got: {err:#}"
+    );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "air-gapped mode must block before any HTTP request"
+    );
+
+    let err2 = fetch_slice_artifacts_with_p2p_and_base_and_air_gapped(
+        "Qwen/Qwen2.5-1.5B-Instruct",
+        Some(&root),
+        LayerRange { start: 0, end: 2 },
+        4,
+        &base,
+        false,
+        None,
+        true,
+    )
+    .await
+    .expect_err("air-gapped mode must reject uncached HF shard fetch");
+    assert!(format!("{err2:#}").contains("--air-gapped"), "{err2:#}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn hf_redirect_policy_allows_only_https_hf_domains_and_blocks_ssrf() {
+    use axum::http::header::LOCATION;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for allowed in [
+        "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct/resolve/main/config.json",
+        "https://cdn-lfs.huggingface.co/repos/foo",
+        "https://cas-bridge.xethub.hf.co/xet-bridge-us/abc",
+        "https://hf.co/Qwen/model",
+    ] {
+        let url = reqwest::Url::parse(allowed).unwrap();
+        assert!(
+            is_allowed_hf_redirect_url(&url),
+            "expected allow: {allowed}"
+        );
+    }
+    for blocked in [
+        "http://huggingface.co/foo",
+        "http://cdn-lfs.hf.co/foo",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://127.0.0.1:8080/secret",
+        "https://[::1]/secret",
+        "https://evil.example/payload",
+        "https://evilhuggingface.co/payload",
+        "https://not-hf.co/payload",
+        "https://user:pass@huggingface.co/foo",
+    ] {
+        let url = reqwest::Url::parse(blocked).unwrap();
+        assert!(
+            !is_allowed_hf_redirect_url(&url),
+            "expected block: {blocked}"
+        );
+    }
+
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_addr = trap_listener.local_addr().unwrap();
+    let trap_hits_srv = trap_hits.clone();
+    let trap_app = Router::new().route(
+        "/exfil",
+        get(move || {
+            let hits = trap_hits_srv.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                "trap"
+            }
+        }),
+    );
+    let trap_server = tokio::spawn(async move {
+        let _ = axum::serve(trap_listener, trap_app).await;
+    });
+
+    let loc = format!("http://{trap_addr}/exfil");
+    let redir_app = Router::new().route(
+        "/{*path}",
+        get(move || {
+            let loc = loc.clone();
+            async move { (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, loc)], "") }
+        }),
+    );
+    let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    let redir_server = tokio::spawn(async move {
+        let _ = axum::serve(redir_listener, redir_app).await;
+    });
+
+    let root = temp_dir("hf-redir-block");
+    std::fs::create_dir_all(&root).unwrap();
+    let err = prepare_model_metadata_with_base(
+        "Qwen/Qwen2.5-1.5B-Instruct",
+        Some(&root),
+        &format!("http://{redir_addr}"),
+    )
+    .await
+    .expect_err("redirect to non-HF host must be blocked");
+    assert!(
+        format!("{err:#}").contains("disallowed target"),
+        "expected redirect block error, got: {err:#}"
+    );
+    assert_eq!(trap_hits.load(Ordering::SeqCst), 0);
+
+    redir_server.abort();
+    trap_server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}

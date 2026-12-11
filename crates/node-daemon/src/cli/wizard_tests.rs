@@ -200,6 +200,7 @@ fn saved_config_prompts_for_one_key_reload_or_reconfigure() {
         resource_preset: WizardResourcePreset::Custom,
         contribute_ram_gb: 10.5,
         contribute_vram_gb: 4.0,
+        air_gapped: false,
         updated_at_unix_ms: 1_700_000_000_000,
     };
     save_swarm_config(&dir, &saved).unwrap();
@@ -270,6 +271,7 @@ fn occupied_saved_port_prompts_to_join_local_swarm_with_isolated_data_dir() {
         resource_preset: WizardResourcePreset::Balanced,
         contribute_ram_gb: 8.0,
         contribute_vram_gb: 4.0,
+        air_gapped: false,
         updated_at_unix_ms: 1_700_000_000_000,
     };
     save_swarm_config(&dir, &saved).unwrap();
@@ -363,6 +365,7 @@ fn occupied_saved_port_allows_reconfigure_branch() {
         resource_preset: WizardResourcePreset::Balanced,
         contribute_ram_gb: 8.0,
         contribute_vram_gb: 0.0,
+        air_gapped: false,
         updated_at_unix_ms: 1_700_000_000_000,
     };
     save_swarm_config(&dir, &saved).unwrap();

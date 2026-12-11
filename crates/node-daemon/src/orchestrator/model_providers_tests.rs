@@ -80,4 +80,9 @@ fn test_provider_registry_opt_in_and_custom_provider_allowlist() {
         Err(err) => err,
     };
     assert!(err.to_string().contains("untrusted-hub"));
+
+    let empty = ProviderRegistry::with_trusted_providers::<[&str; 0], &str>([])
+        .expect("empty provider list should succeed");
+    assert!(empty.enabled_ids().is_empty());
+    assert!(!empty.is_enabled("huggingface"));
 }

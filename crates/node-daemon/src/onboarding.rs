@@ -56,7 +56,7 @@ fn build_scan_options(args: &CliArgs, probe_hardware: bool, lan_timeout: Duratio
         .filter(|s| !s.trim().is_empty());
     ScanOptions {
         data_dir: resolve_data_dir(args.data_dir.as_deref()),
-        lan_discovery_timeout: if args.no_lan_discovery {
+        lan_discovery_timeout: if args.no_lan_discovery || args.effective_air_gapped() {
             Duration::ZERO
         } else {
             lan_timeout
@@ -132,7 +132,12 @@ pub async fn run_scan_command(
     opts: ScanCommandOpts,
     out: &mut dyn Write,
 ) -> Result<SetupRecommendation> {
-    let registry = ProviderRegistry::with_trusted_providers(&args.trusted_providers)?;
+    let trusted_providers = if args.effective_air_gapped() {
+        crate::cli::config::sanitize_air_gapped_providers(&args.trusted_providers)
+    } else {
+        args.trusted_providers.clone()
+    };
+    let registry = ProviderRegistry::with_trusted_providers(&trusted_providers)?;
     let scan_opts = build_scan_options(args, opts.probe_hardware, opts.lan_discovery_timeout);
     let active_profile = load_node_profile(&scan_opts.data_dir)?;
     let scan = SwarmScanner::scan_environment(&scan_opts).await;
@@ -330,7 +335,7 @@ pub async fn run_setup_wizard_with_probe<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> Result<(Option<NodeProfile>, SetupRecommendation)> {
-    let lan_timeout = if args.no_lan_discovery || !probe_hardware {
+    let lan_timeout = if args.no_lan_discovery || args.effective_air_gapped() || !probe_hardware {
         Duration::ZERO
     } else {
         Duration::from_millis(800)
@@ -347,7 +352,12 @@ pub async fn run_setup_wizard_with_probe<R: BufRead, W: Write>(
     let workload = parse_workload_choice(&workload_raw)?;
 
     if !detailed {
-        let registry = ProviderRegistry::with_trusted_providers(&args.trusted_providers)?;
+        let trusted_providers = if args.effective_air_gapped() {
+            crate::cli::config::sanitize_air_gapped_providers(&args.trusted_providers)
+        } else {
+            args.trusted_providers.clone()
+        };
+        let registry = ProviderRegistry::with_trusted_providers(&trusted_providers)?;
         let mut rec = propose_setup(
             &scan,
             &registry,
@@ -432,6 +442,11 @@ fn run_detailed_wizard<R: BufRead, W: Write>(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect()
+    };
+    let provider_list = if args.effective_air_gapped() {
+        crate::cli::config::sanitize_air_gapped_providers(&provider_list)
+    } else {
+        provider_list
     };
     let registry = ProviderRegistry::with_trusted_providers(&provider_list)?;
 

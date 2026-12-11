@@ -2323,3 +2323,71 @@ async fn test_revoke_peer_http_endpoint_enforces_auth_disconnects_and_persists_d
     gateway.shutdown().await;
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test]
+async fn test_air_gapped_gateway_exposes_status_flag_and_blocks_remote_recommend_providers() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "harmony-airgap-gw-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let http_addr = free_addr();
+    let api_key = "g".repeat(64);
+    let gateway = Orchestrator::start(Config {
+        mode: NodeMode::Client,
+        listen_addr: "127.0.0.1:0".into(),
+        total_layers: Some(8),
+        serve_http: true,
+        http_listen_addr: http_addr.to_string(),
+        api_key: Some(api_key.clone()),
+        data_dir: Some(temp_dir.clone()),
+        air_gapped: true,
+        probe_environment: false,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("start air-gapped gateway");
+
+    let http = reqwest::Client::new();
+    let base_url = format!("http://{http_addr}");
+    for _ in 0..40 {
+        if http.get(format!("{base_url}/healthz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let status_resp = http
+        .get(format!("{base_url}/v1/swarm/status?format=json"))
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .expect("status");
+    assert_eq!(status_resp.status().as_u16(), 200);
+    let status: Value = status_resp.json().await.expect("status json");
+    assert_eq!(status["air_gapped"].as_bool(), Some(true));
+
+    let rec_resp = http
+        .get(format!("{base_url}/v1/swarm/recommend?workload=coding"))
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .expect("recommend");
+    assert_eq!(rec_resp.status().as_u16(), 200);
+    let rec: Value = rec_resp.json().await.expect("recommend json");
+    assert_eq!(
+        rec["recommended_models"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(99),
+        0
+    );
+
+    gateway.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}

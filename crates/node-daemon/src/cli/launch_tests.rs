@@ -219,6 +219,7 @@ fn active_local_swarm_detection_identifies_occupied_port_and_isolates_data_dir()
         resource_preset: WizardResourcePreset::Balanced,
         contribute_ram_gb: 8.0,
         contribute_vram_gb: 0.0,
+        air_gapped: false,
         updated_at_unix_ms: 1_700_000_000_000,
     };
 
@@ -407,4 +408,49 @@ fn harmony_animation_predicate_and_static_vs_tty_rendering() {
     let cancel_text = String::from_utf8(cancel_out).unwrap();
     assert!(cancel_text.starts_with("\x1b[?25l"));
     assert!(cancel_text.ends_with("\x1b[?25h"));
+}
+
+#[tokio::test]
+async fn wait_for_healthz_refuses_307_redirects() {
+    use axum::http::{header::LOCATION, StatusCode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_addr = trap_listener.local_addr().unwrap();
+    let trap_hits_srv = trap_hits.clone();
+    let trap_app = Router::new().route(
+        "/exfil",
+        get(move || {
+            let hits = trap_hits_srv.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                "ok"
+            }
+        }),
+    );
+    let trap_server = tokio::spawn(async move {
+        let _ = axum::serve(trap_listener, trap_app).await;
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let loc = format!("http://{trap_addr}/exfil");
+    let app = Router::new().route(
+        "/healthz",
+        get(move || {
+            let loc = loc.clone();
+            async move { (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, loc)], "") }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    assert!(!wait_for_healthz(&addr.to_string(), Duration::from_millis(180)).await);
+    assert_eq!(trap_hits.load(Ordering::SeqCst), 0);
+
+    server.abort();
+    trap_server.abort();
 }

@@ -122,6 +122,8 @@ pub struct Config {
     pub identity_file: Option<PathBuf>,
     /// Allowlisted model source provider IDs.
     pub trusted_providers: Vec<String>,
+    /// Strict air-gapped / offline enclave mode (`--air-gapped` / `HARMONY_AIR_GAPPED=1`).
+    pub air_gapped: bool,
     /// Run benchmark workflow instead of query/demo serving.
     pub run_bench: bool,
     /// Number of prompts for `harmony bench`.
@@ -143,6 +145,36 @@ pub struct Config {
     /// Probe GPUs and localhost runtimes at startup. Always true from the
     /// CLI; tests switch it off to stay hermetic.
     pub probe_environment: bool,
+}
+
+pub(crate) fn env_flag_is_true(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        let trimmed = v.trim();
+        !trimmed.is_empty()
+            && trimmed != "0"
+            && !trimmed.eq_ignore_ascii_case("false")
+            && !trimmed.eq_ignore_ascii_case("no")
+            && !trimmed.eq_ignore_ascii_case("off")
+    })
+}
+
+/// Filter `providers` for strict `--air-gapped` mode: strips all remote/network
+/// providers (`huggingface`, `nvidia-ngc`, `ollama`) and preserves `local-mirror`
+/// only when configured against a local filesystem path.
+pub(crate) fn sanitize_air_gapped_providers(providers: &[String]) -> Vec<String> {
+    let local_fs_mirror =
+        crate::orchestrator::model_providers::LocalMirrorProvider::default().is_local_filesystem();
+    if !local_fs_mirror {
+        return Vec::new();
+    }
+    let has_local_mirror = providers
+        .iter()
+        .any(|p| p.trim().eq_ignore_ascii_case("local-mirror"));
+    if has_local_mirror {
+        vec!["local-mirror".to_string()]
+    } else {
+        Vec::new()
+    }
 }
 
 impl Config {
@@ -261,6 +293,7 @@ impl Default for Config {
             data_dir: None,
             identity_file: None,
             trusted_providers: vec!["huggingface".to_string()],
+            air_gapped: false,
             run_bench: false,
             bench_prompts: 8,
             bench_max_tokens: 64,
@@ -277,6 +310,7 @@ impl Default for Config {
 
 impl From<CliArgs> for Config {
     fn from(a: CliArgs) -> Self {
+        let air_gapped = a.effective_air_gapped();
         let mut mode = a.mode;
         let mut query = a.query;
         let mut serve_http = false;
@@ -331,12 +365,17 @@ impl From<CliArgs> for Config {
         {
             auto_assign_layers = true;
         }
-        let lan_discovery = if a.no_lan_discovery {
+        let lan_discovery = if air_gapped || a.no_lan_discovery {
             false
         } else if a.lan_discovery {
             true
         } else {
             listen_addr_is_local_or_private(&a.listen_addr)
+        };
+        let trusted_providers = if air_gapped {
+            sanitize_air_gapped_providers(&a.trusted_providers)
+        } else {
+            a.trusted_providers
         };
         let (rag_max_context_tokens, rag_max_context_tokens_explicit) =
             match a.rag_max_context_tokens {
@@ -556,7 +595,8 @@ impl From<CliArgs> for Config {
             rebalance_on_join: a.rebalance_on_join,
             data_dir: a.data_dir,
             identity_file: None,
-            trusted_providers: a.trusted_providers,
+            trusted_providers,
+            air_gapped,
             run_bench,
             bench_prompts,
             bench_max_tokens,

@@ -322,6 +322,8 @@ pub fn open_browser_best_effort(url: &str) {
 pub async fn wait_for_healthz(http_listen_addr: &str, timeout: Duration) -> bool {
     let url = build_healthz_url(http_listen_addr);
     let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(400))
         .build()
     else {

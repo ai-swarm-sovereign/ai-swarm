@@ -491,6 +491,25 @@ pub(super) async fn status(
     };
     let pending_ui_reveal = state.pending_ui_reveal.load(Ordering::SeqCst);
 
+    let cache_hits_total = json!({
+        "exact": state.cache_hits_exact.load(Ordering::Relaxed),
+        "semantic": state.cache_hits_semantic.load(Ordering::Relaxed),
+        "none": state.cache_hits_none.load(Ordering::Relaxed),
+    });
+    let credentials = json!({
+        "api_auth_enabled": api_auth_enabled,
+        "masked_token": masked_token,
+        "token_last4": token_last4,
+        "masked_cluster_secret": masked_cluster_secret,
+        "cluster_secret_last4": cluster_secret_last4,
+        "credentials_revealed": credentials_revealed,
+        "pending_ui_reveal": pending_ui_reveal,
+        "peer_id": state.local_peer_id,
+        "join_host": state.join_host(),
+        "has_cluster_secret": state.has_cluster_secret(),
+        "gateway_url": build_http_base_url_with_tls(&state.http_listen_addr, state.http_tls_enabled),
+    });
+
     Json(json!({
         "peer_id": state.local_peer_id,
         "known_peers": known_peers,
@@ -507,11 +526,7 @@ pub(super) async fn status(
         "kv_compression_ratio": kv_compression_ratio,
         "kv_saved_bytes": kv_saved_bytes,
         "cache_hit": cache_hit,
-        "cache_hits_total": {
-            "exact": state.cache_hits_exact.load(Ordering::Relaxed),
-            "semantic": state.cache_hits_semantic.load(Ordering::Relaxed),
-            "none": state.cache_hits_none.load(Ordering::Relaxed),
-        },
+        "cache_hits_total": cache_hits_total,
         "early_exit_layer": early_exit_layer,
         "early_exits_total": state.early_exits_total.load(Ordering::Relaxed),
         "active_adapter": active_adapter,
@@ -525,19 +540,8 @@ pub(super) async fn status(
         "cluster_auth_enabled": state.net.has_admission_control(),
         "api_auth_enabled": api_auth_enabled,
         "http_tls_enabled": state.http_tls_enabled,
-        "credentials": {
-            "api_auth_enabled": api_auth_enabled,
-            "masked_token": masked_token,
-            "token_last4": token_last4,
-            "masked_cluster_secret": masked_cluster_secret,
-            "cluster_secret_last4": cluster_secret_last4,
-            "credentials_revealed": credentials_revealed,
-            "pending_ui_reveal": pending_ui_reveal,
-            "peer_id": state.local_peer_id,
-            "join_host": state.join_host(),
-            "has_cluster_secret": state.has_cluster_secret(),
-            "gateway_url": build_http_base_url_with_tls(&state.http_listen_addr, state.http_tls_enabled),
-        },
+        "air_gapped": state.air_gapped,
+        "credentials": credentials,
         "allowed_peers_count": allowed_peers_count,
         "audit_rate": state.client_cfg.audit_rate,
         "queue_tier": queue_tier,

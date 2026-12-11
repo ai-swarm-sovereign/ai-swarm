@@ -122,6 +122,7 @@ pub fn validate_loopback_url(url: &str) -> BridgeResult<String> {
 fn http_client(connect_timeout: Duration, timeout: Duration) -> BridgeResult<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
         .timeout(timeout)
         .pool_max_idle_per_host(8)

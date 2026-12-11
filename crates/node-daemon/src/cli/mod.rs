@@ -1,7 +1,7 @@
 //! Command-line interface and the validated runtime `Config`.
 
 pub mod banner;
-mod config;
+pub(crate) mod config;
 pub mod launch;
 mod launch_anim;
 pub mod swarm_config;
@@ -713,6 +713,17 @@ pub struct CliArgs {
     )]
     pub trusted_providers: Vec<String>,
 
+    /// Enforce strict air-gapped enclave mode (`HARMONY_AIR_GAPPED=1`): blocks outbound
+    /// Hugging Face HTTP fetches, disables UDP LAN discovery broadcasts, restricts
+    /// providers to local-only sources, and rejects external DNS seed resolution.
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with = "lan_discovery",
+        global = true
+    )]
+    pub air_gapped: bool,
+
     /// Auto-open the web dashboard in the default browser once ready.
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub open: bool,
@@ -723,6 +734,11 @@ pub struct CliArgs {
 }
 
 impl CliArgs {
+    /// True when `--air-gapped` or `HARMONY_AIR_GAPPED` is active.
+    pub fn effective_air_gapped(&self) -> bool {
+        self.air_gapped || config::env_flag_is_true("HARMONY_AIR_GAPPED")
+    }
+
     /// True when invoked with no subcommand and no operational overrides,
     /// allowing interactive TTY launches to enter the unified swarm wizard.
     pub fn is_bare_invocation(&self) -> bool {

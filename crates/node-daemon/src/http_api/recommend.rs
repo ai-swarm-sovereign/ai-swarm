@@ -204,11 +204,18 @@ pub(super) async fn get_swarm_recommend(
     let preset = parsed_preset
         .or_else(|| active_profile.as_ref().map(|p| p.preset))
         .unwrap_or(ResourcePreset::Balanced);
-    let provider_list = active_profile
+    let raw_providers = active_profile
         .as_ref()
         .map(|p| &p.trusted_providers)
         .filter(|v| !v.is_empty())
         .unwrap_or(&state.trusted_providers);
+    let sanitized_providers;
+    let provider_list = if state.air_gapped {
+        sanitized_providers = crate::cli::config::sanitize_air_gapped_providers(raw_providers);
+        &sanitized_providers
+    } else {
+        raw_providers
+    };
     let registry = match ProviderRegistry::with_trusted_providers(provider_list) {
         Ok(reg) => reg,
         Err(err) => {
@@ -319,11 +326,25 @@ pub(super) async fn post_swarm_profile(
         None => None,
     };
 
-    let requested_providers = req
-        .trusted_providers
-        .clone()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| state.trusted_providers.clone());
+    let requested_providers = if state.air_gapped {
+        if let Some(explicit) = req.trusted_providers.as_ref() {
+            let sanitized = crate::cli::config::sanitize_air_gapped_providers(explicit);
+            if sanitized.len() != explicit.iter().filter(|s| !s.trim().is_empty()).count() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Remote model providers are blocked in --air-gapped mode".to_string(),
+                );
+            }
+            sanitized
+        } else {
+            crate::cli::config::sanitize_air_gapped_providers(&state.trusted_providers)
+        }
+    } else {
+        req.trusted_providers
+            .clone()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| state.trusted_providers.clone())
+    };
     let registry = match ProviderRegistry::with_trusted_providers(&requested_providers) {
         Ok(reg) => reg,
         Err(err) => {

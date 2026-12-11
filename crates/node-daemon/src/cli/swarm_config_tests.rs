@@ -176,6 +176,7 @@ fn saved_swarm_config_toml_round_trips_and_maps_all_runtime_flags() {
         resource_preset: WizardResourcePreset::Balanced,
         contribute_ram_gb: 8.5,
         contribute_vram_gb: 6.0,
+        air_gapped: false,
         updated_at_unix_ms: 1_700_000_000_000,
     };
 
@@ -209,6 +210,15 @@ fn saved_swarm_config_toml_round_trips_and_maps_all_runtime_flags() {
     assert!(!runtime.auto_assign_layers);
     assert_eq!(runtime.contribute_ram_gb, Some(8.5));
     assert_eq!(runtime.contribute_vram_gb, Some(6.0));
+    assert!(!runtime.air_gapped);
+
+    let mut air_gapped_saved = saved.clone();
+    air_gapped_saved.listen_addr = "0.0.0.0:7777".to_string();
+    air_gapped_saved.air_gapped = true;
+    let air_gapped_rt = build_runtime_config(&air_gapped_saved, &base_args).unwrap();
+    assert!(air_gapped_rt.air_gapped);
+    assert!(!air_gapped_rt.lan_discovery);
+    assert!(air_gapped_rt.trusted_providers.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

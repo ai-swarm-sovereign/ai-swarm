@@ -175,6 +175,19 @@ fn validate(config: &Config) -> Result<()> {
     if config.total_layers == Some(0) {
         bail!("--total-layers must be positive");
     }
+    if config.air_gapped {
+        for seed in &config.dns_seed {
+            let is_loopback_socket = seed
+                .trim()
+                .parse::<SocketAddr>()
+                .is_ok_and(|sock| sock.ip().is_loopback());
+            if !is_loopback_socket {
+                bail!(
+                    "external --dns-seed '{seed}' is blocked in --air-gapped mode; use --bootstrap-peers"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -182,6 +195,11 @@ impl Orchestrator {
     /// Profile the machine, ingest knowledge, build the configured engine,
     /// and join the swarm.
     pub async fn start(mut config: Config) -> Result<Self> {
+        if config.air_gapped {
+            config.lan_discovery = false;
+            config.trusted_providers =
+                crate::cli::config::sanitize_air_gapped_providers(&config.trusted_providers);
+        }
         validate(&config)?;
         if config.probe_environment || config.data_dir.is_some() {
             if let Some(profile_path) = crate::onboarding::inherit_saved_profile(&mut config)? {
@@ -336,9 +354,10 @@ impl Orchestrator {
         let embedder = rag::build_embedder(&config).await?;
         if config.tokenizer_path.is_none() {
             if let Some(repo_id) = &config.hf_model {
-                let metadata = crate::hf_fetch::prepare_model_metadata(
+                let metadata = crate::hf_fetch::prepare_model_metadata_with_air_gapped(
                     repo_id,
                     config.hf_cache_dir.as_deref(),
+                    config.air_gapped,
                 )
                 .await
                 .with_context(|| format!("preparing Hugging Face model metadata for {repo_id}"))?;
@@ -617,7 +636,7 @@ impl Orchestrator {
                 kind,
                 config.knowledge_dir.is_some() || knowledge.as_ref().is_some_and(|k| !k.is_empty()),
             ),
-            lan_discovery: config.lan_discovery,
+            lan_discovery: config.lan_discovery && !config.air_gapped,
             lan_discovery_port: 7778,
             lan_discovery_interval: Duration::from_secs(2),
             admission,
@@ -629,7 +648,20 @@ impl Orchestrator {
                     reload_interval: Duration::from_secs(2),
                 }),
             revoked_peers_file,
-            dns_seeds: config.dns_seed.clone(),
+            dns_seeds: if config.air_gapped {
+                config
+                    .dns_seed
+                    .iter()
+                    .filter(|s| {
+                        s.trim()
+                            .parse::<SocketAddr>()
+                            .is_ok_and(|sock| sock.ip().is_loopback())
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                config.dns_seed.clone()
+            },
             dns_discovery_interval: Duration::from_secs(5),
         };
         let net = ControlPlaneNetwork::start(net_cfg, handler.clone())
@@ -985,6 +1017,7 @@ impl Orchestrator {
             self.config.max_concurrent_generations,
             self.config.contributor_priority,
         )
+        .with_air_gapped(self.config.air_gapped)
         .with_onboarding_options(
             scanner::resolve_data_dir(self.config.data_dir.as_deref()),
             self.config.trusted_providers.clone(),

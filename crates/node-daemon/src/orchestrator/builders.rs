@@ -215,9 +215,13 @@ pub(super) async fn build_engine(
     }
 
     if let Some(repo_id) = &config.hf_model {
-        let metadata = hf_fetch::prepare_model_metadata(repo_id, config.hf_cache_dir.as_deref())
-            .await
-            .with_context(|| format!("preparing Hugging Face model metadata for {repo_id}"))?;
+        let metadata = hf_fetch::prepare_model_metadata_with_air_gapped(
+            repo_id,
+            config.hf_cache_dir.as_deref(),
+            config.air_gapped,
+        )
+        .await
+        .with_context(|| format!("preparing Hugging Face model metadata for {repo_id}"))?;
         info!(
             repo = %repo_id,
             cache = %metadata.cache_dir.display(),

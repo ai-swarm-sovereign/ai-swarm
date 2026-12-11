@@ -263,7 +263,9 @@ async fn main() -> Result<()> {
                     json: *json,
                     apply: *apply,
                     probe_hardware: true,
-                    lan_discovery_timeout: if cli_args.no_lan_discovery {
+                    lan_discovery_timeout: if cli_args.no_lan_discovery
+                        || cli_args.effective_air_gapped()
+                    {
                         Duration::ZERO
                     } else {
                         Duration::from_millis(800)
