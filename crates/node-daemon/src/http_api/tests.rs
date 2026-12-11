@@ -1852,7 +1852,10 @@ async fn test_credentials_reveal_and_rotate_reject_cleartext_non_loopback_unless
         axum::http::header::AUTHORIZATION,
         format!("Bearer {api_key}").parse().unwrap(),
     );
-    headers.insert(axum::http::header::HOST, "192.168.1.10:8787".parse().unwrap());
+    headers.insert(
+        axum::http::header::HOST,
+        "192.168.1.10:8787".parse().unwrap(),
+    );
     headers.insert("x-harmony-action", "rotate-token".parse().unwrap());
 
     let remote_peer = axum::Extension(ConnectInfo(
@@ -1879,8 +1882,12 @@ async fn test_credentials_reveal_and_rotate_reject_cleartext_non_loopback_unless
         Some("remote_cleartext_reveal_forbidden")
     );
 
-    let rotate_remote =
-        post_token_rotate(State(base_state.clone()), Some(remote_peer), headers.clone()).await;
+    let rotate_remote = post_token_rotate(
+        State(base_state.clone()),
+        Some(remote_peer),
+        headers.clone(),
+    )
+    .await;
     assert_eq!(rotate_remote.status(), StatusCode::FORBIDDEN);
 
     // 2. Cleartext wildcard listen_addr without ConnectInfo -> also 403 Forbidden.
@@ -1909,12 +1916,8 @@ async fn test_credentials_reveal_and_rotate_reject_cleartext_non_loopback_unless
 
     // 4. Non-loopback peer with TLS enabled -> 200 OK with https:// gateway_url.
     let tls_state = base_state.clone().with_http_security(true, false);
-    let reveal_tls = post_credentials_reveal(
-        State(tls_state.clone()),
-        Some(remote_peer),
-        headers.clone(),
-    )
-    .await;
+    let reveal_tls =
+        post_credentials_reveal(State(tls_state.clone()), Some(remote_peer), headers.clone()).await;
     assert_eq!(reveal_tls.status(), StatusCode::OK);
     let tls_json = response_json(reveal_tls).await;
     assert_eq!(tls_json["gateway_url"], "https://127.0.0.1:8787");
@@ -1948,11 +1951,9 @@ fn test_http_tls_config_loads_valid_pem_and_rejects_invalid_files() {
     ));
     std::fs::create_dir_all(&temp_dir).unwrap();
 
-    let cert = rcgen::generate_simple_self_signed(vec![
-        "127.0.0.1".to_string(),
-        "localhost".to_string(),
-    ])
-    .expect("generate self-signed cert");
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
+            .expect("generate self-signed cert");
     let cert_path = temp_dir.join("gateway.crt");
     let key_path = temp_dir.join("gateway.key");
     let empty_cert_path = temp_dir.join("empty.crt");

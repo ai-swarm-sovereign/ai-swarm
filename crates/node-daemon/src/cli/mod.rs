@@ -520,11 +520,21 @@ pub struct CliArgs {
     pub api_key: Option<String>,
 
     /// Path to a PEM-encoded X.509 certificate chain enabling native HTTPS (`rustls`) on the HTTP gateway.
-    #[arg(long, value_name = "PEM_PATH", requires = "http_tls_key", global = true)]
+    #[arg(
+        long,
+        value_name = "PEM_PATH",
+        requires = "http_tls_key",
+        global = true
+    )]
     pub http_tls_cert: Option<PathBuf>,
 
     /// Path to the PEM-encoded private key matching `--http-tls-cert` for native gateway HTTPS.
-    #[arg(long, value_name = "PEM_PATH", requires = "http_tls_cert", global = true)]
+    #[arg(
+        long,
+        value_name = "PEM_PATH",
+        requires = "http_tls_cert",
+        global = true
+    )]
     pub http_tls_key: Option<PathBuf>,
 
     /// Explicitly allow `/v1/swarm/credentials/reveal` and `/v1/swarm/token/rotate` over cleartext non-loopback HTTP (not recommended).

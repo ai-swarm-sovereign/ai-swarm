@@ -384,7 +384,8 @@ pub fn spawn_dashboard_ready_watcher_with_tls(
     tls_enabled: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let ready = wait_for_http_ready(&http_listen_addr, tls_enabled, Duration::from_secs(15)).await;
+        let ready =
+            wait_for_http_ready(&http_listen_addr, tls_enabled, Duration::from_secs(15)).await;
         if !ready {
             return;
         }

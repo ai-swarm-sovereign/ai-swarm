@@ -1755,7 +1755,9 @@ async fn send_raw_https_request(
     tls.flush().await.expect("flush http");
 
     let mut raw = Vec::new();
-    tls.read_to_end(&mut raw).await.expect("read https response");
+    tls.read_to_end(&mut raw)
+        .await
+        .expect("read https response");
     let text = String::from_utf8_lossy(&raw).into_owned();
     let (head, body) = text
         .split_once("\r\n\r\n")
@@ -1780,11 +1782,9 @@ async fn test_gateway_native_https_tls_listener_serves_healthz_models_and_creden
     ));
     std::fs::create_dir_all(&temp_dir).unwrap();
 
-    let generated = rcgen::generate_simple_self_signed(vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-    ])
-    .expect("generate self-signed gateway cert");
+    let generated =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("generate self-signed gateway cert");
     let cert_der = generated.cert.der().clone();
     let cert_path = temp_dir.join("gateway.crt");
     let key_path = temp_dir.join("gateway.key");
@@ -1824,7 +1824,10 @@ async fn test_gateway_native_https_tls_listener_serves_healthz_models_and_creden
     .await
     .expect("start TLS-enabled gateway");
     assert!(gateway.http_tls_enabled());
-    let api_key = gateway.api_key().expect("auto-generated api_key").to_string();
+    let api_key = gateway
+        .api_key()
+        .expect("auto-generated api_key")
+        .to_string();
 
     for _ in 0..40 {
         if tokio::net::TcpStream::connect(https_addr).await.is_ok() {
@@ -1888,4 +1891,3 @@ async fn test_gateway_native_https_tls_listener_serves_healthz_models_and_creden
     gateway.shutdown().await;
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
-
