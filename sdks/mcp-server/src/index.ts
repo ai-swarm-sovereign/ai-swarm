@@ -1,6 +1,8 @@
 export { discoverGatewayFromConfig, resolveRootDataDir } from "./config.js";
 export {
+  MAX_MCP_HTTP_BODY_BYTES,
   createSwarmMcpHttpHandler,
+  isLoopbackHost,
   startStreamableHttpMcpServer,
   type RunningStreamableHttpMcpServer,
   type StreamableHttpMcpOptions,
