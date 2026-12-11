@@ -1200,3 +1200,368 @@ async fn control_handler_reject_if_unadmitted_fails_closed_when_network_unset() 
         .reject_if_unadmitted("unadmitted-peer-id")
         .is_none());
 }
+
+#[tokio::test]
+async fn lan_beacon_mac_binds_listen_port_and_is_domain_separated_from_peer_register() {
+    use super::admission::{admission_tag, hex_encode, lan_beacon_tag};
+    use super::lan_dns::LanBeacon;
+    use protocol::serialization::WIRE_VERSION;
+
+    let mut cfg = fast_cfg();
+    cfg.admission = Some(AdmissionConfig {
+        secret_key: [55u8; 32],
+        max_clock_skew: Duration::from_secs(30),
+    });
+    let sender = start_with(cfg.clone()).await;
+    sender.set_local_capability(capability(
+        sender.local_peer_id(),
+        LayerRange { start: 0, end: 8 },
+    ));
+    let verifier = start_with(cfg).await;
+
+    let beacon = sender.local_lan_beacon().expect("local beacon");
+    assert!(
+        verifier.verify_lan_beacon_admission(&beacon),
+        "untampered beacon must verify"
+    );
+
+    // Mutating listen_port on a signed beacon must fail MAC verification.
+    let mut tampered_port = beacon.clone();
+    tampered_port.listen_port = if tampered_port.listen_port == 65534 {
+        65533
+    } else {
+        65534
+    };
+    let encoded_tampered = tampered_port.encode();
+    let decoded_tampered = LanBeacon::decode(&encoded_tampered).expect("decodes structurally");
+    assert!(
+        !verifier.verify_lan_beacon_admission(&decoded_tampered),
+        "mutated listen_port must fail beacon MAC verification"
+    );
+
+    // Cross-protocol domain separation: PeerRegister tag must not verify as LanBeacon, and vice versa.
+    let reg = sender.local_register().expect("local register");
+    let reg_proof = reg.admission.as_ref().expect("admission proof");
+    let cross_beacon = LanBeacon {
+        peer_id: sender.local_peer_id().clone(),
+        listen_port: sender.local_addr().unwrap().port(),
+        wire_version: WIRE_VERSION,
+        vocab_fingerprint: reg.capability.vocab_fingerprint,
+        timestamp_ms: reg_proof.timestamp_ms,
+        nonce: reg_proof.nonce,
+        admission_tag_hex: Some(hex_encode(&reg_proof.tag)),
+    };
+    assert!(
+        !verifier.verify_lan_beacon_admission(&cross_beacon),
+        "PeerRegister tag must not verify as LanBeacon"
+    );
+
+    let mut cross_reg = reg.clone();
+    cross_reg.admission.as_mut().unwrap().tag = lan_beacon_tag(
+        &[55u8; 32],
+        sender.local_peer_id(),
+        sender.local_addr().unwrap().port(),
+        WIRE_VERSION,
+        cross_reg.capability.vocab_fingerprint,
+        reg_proof.timestamp_ms,
+        reg_proof.nonce + 10,
+    )
+    .to_vec();
+    cross_reg.admission.as_mut().unwrap().nonce = reg_proof.nonce + 10;
+    assert!(
+        verifier
+            .verify_registration_admission(sender.local_peer_id(), &cross_reg)
+            .is_err(),
+        "LanBeacon tag must not verify as PeerRegister"
+    );
+
+    // Mutating listen_addr on a signed PeerRegister must also fail MAC verification.
+    let mut tampered_reg = sender.local_register().expect("fresh register");
+    tampered_reg.capability.listen_addr = "10.99.99.99:65534".to_string();
+    assert!(
+        verifier
+            .verify_registration_admission(sender.local_peer_id(), &tampered_reg)
+            .is_err(),
+        "mutated listen_addr must fail PeerRegister MAC verification"
+    );
+
+    // Fresh unmodified PeerRegister verifies once, confirming admission_tag matches.
+    let valid_reg = sender.local_register().expect("valid register");
+    let expected_tag = admission_tag(
+        &[55u8; 32],
+        sender.local_peer_id(),
+        &valid_reg.capability.listen_addr,
+        WIRE_VERSION,
+        valid_reg.capability.vocab_fingerprint,
+        valid_reg.admission.as_ref().unwrap().timestamp_ms,
+        valid_reg.admission.as_ref().unwrap().nonce,
+    );
+    assert_eq!(valid_reg.admission.as_ref().unwrap().tag, expected_tag);
+    assert!(verifier
+        .verify_registration_admission(sender.local_peer_id(), &valid_reg)
+        .is_ok());
+
+    verifier.shutdown().await;
+    sender.shutdown().await;
+}
+
+#[tokio::test]
+async fn sweep_lan_beacons_accepts_valid_beacon_and_rejects_mutated_listen_port() {
+    use super::admission::{hex_encode, lan_beacon_tag};
+    use super::lan_dns::{sweep_lan_beacons, LanBeacon};
+    use protocol::serialization::WIRE_VERSION;
+
+    let port = free_udp_port();
+    let secret_key = [61u8; 32];
+    let now = now_unix_ms();
+
+    let good_peer = "a".repeat(64);
+    let good_port = 17777;
+    let good_beacon = LanBeacon {
+        peer_id: good_peer.clone(),
+        listen_port: good_port,
+        wire_version: WIRE_VERSION,
+        vocab_fingerprint: 0,
+        timestamp_ms: now,
+        nonce: 1,
+        admission_tag_hex: Some(hex_encode(&lan_beacon_tag(
+            &secret_key,
+            &good_peer,
+            good_port,
+            WIRE_VERSION,
+            0,
+            now,
+            1,
+        ))),
+    };
+
+    let tampered_peer = "b".repeat(64);
+    let mut tampered_beacon = LanBeacon {
+        peer_id: tampered_peer.clone(),
+        listen_port: 18888,
+        wire_version: WIRE_VERSION,
+        vocab_fingerprint: 0,
+        timestamp_ms: now,
+        nonce: 2,
+        admission_tag_hex: Some(hex_encode(&lan_beacon_tag(
+            &secret_key,
+            &tampered_peer,
+            18888,
+            WIRE_VERSION,
+            0,
+            now,
+            2,
+        ))),
+    };
+    tampered_beacon.listen_port = 65534;
+
+    let target: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sweep_task = tokio::spawn(async move {
+        sweep_lan_beacons(port, Duration::from_millis(250), Some(&secret_key)).await
+    });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    sender
+        .send_to(tampered_beacon.encode().as_bytes(), target)
+        .await
+        .unwrap();
+    sender
+        .send_to(good_beacon.encode().as_bytes(), target)
+        .await
+        .unwrap();
+
+    let results = sweep_task.await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].peer_id, good_peer);
+    assert_eq!(results[0].addr.port(), good_port);
+}
+
+#[tokio::test]
+async fn peer_register_and_lan_beacon_replay_proofs_are_rejected() {
+    let mut cfg = fast_cfg();
+    cfg.admission = Some(AdmissionConfig {
+        secret_key: [33u8; 32],
+        max_clock_skew: Duration::from_secs(30),
+    });
+    let seed = start_with(cfg.clone()).await;
+    let worker = start_with(cfg).await;
+
+    worker.connect_bootstrap(&seed_addr(&seed)).await.unwrap();
+    worker.set_local_capability(capability(
+        worker.local_peer_id(),
+        LayerRange { start: 0, end: 8 },
+    ));
+    let reg = worker.local_register().expect("worker register");
+
+    let first = worker
+        .transport()
+        .request(seed.local_peer_id(), &Message::PeerRegister(reg.clone()))
+        .await
+        .expect("initial PeerRegister succeeds");
+    assert!(matches!(first, Message::RegisterAck(ref a) if a.accepted));
+
+    // Replaying the exact same PeerRegister proof must be rejected.
+    let replay_err = worker
+        .transport()
+        .request(seed.local_peer_id(), &Message::PeerRegister(reg))
+        .await
+        .expect_err("replayed PeerRegister proof must be rejected");
+    assert!(
+        replay_err.to_string().contains("replayed") || replay_err.to_string().contains("Rejected"),
+        "{replay_err}"
+    );
+
+    // Replaying an identical LanBeacon proof must also be rejected.
+    let beacon = worker.local_lan_beacon().expect("worker beacon");
+    assert!(seed.verify_lan_beacon_admission(&beacon));
+    assert!(
+        !seed.verify_lan_beacon_admission(&beacon),
+        "replayed LanBeacon proof must be rejected"
+    );
+
+    worker.shutdown().await;
+    seed.shutdown().await;
+}
+
+#[tokio::test]
+async fn admission_replay_cache_is_bounded_and_evicts_after_two_clock_skews() {
+    let mut cfg = fast_cfg();
+    cfg.admission = Some(AdmissionConfig {
+        secret_key: [44u8; 32],
+        max_clock_skew: Duration::from_secs(30),
+    });
+    let node = start_with(cfg).await;
+    let skew = Duration::from_secs(30);
+
+    // Within 2 * max_clock_skew (60_000 ms), duplicate proof is rejected.
+    assert!(node.record_admission_nonce_at("peer-1", 100_000, 1, skew, 100_000));
+    assert!(!node.record_admission_nonce_at("peer-1", 100_000, 1, skew, 159_999));
+    // Past 2 * max_clock_skew, the old entry is evicted.
+    assert!(node.record_admission_nonce_at("peer-1", 100_000, 1, skew, 160_001));
+
+    // Cache size stays bounded at MAX_ADMISSION_REPLAY_CACHE.
+    for i in 0..(MAX_ADMISSION_REPLAY_CACHE as u64 + 128) {
+        assert!(node.record_admission_nonce_at("peer-flood", 200_000, i, skew, 200_000));
+    }
+    assert_eq!(
+        lock(&node.admission_replay_cache).len(),
+        MAX_ADMISSION_REPLAY_CACHE
+    );
+
+    node.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_connected_peer_ignores_spoofed_lan_beacon_address() {
+    use super::lan_dns::LanBeacon;
+    use protocol::serialization::WIRE_VERSION;
+
+    let port = free_udp_port();
+    let mut seed_cfg = fast_cfg();
+    seed_cfg.lan_discovery = true;
+    seed_cfg.lan_discovery_port = port;
+    seed_cfg.lan_discovery_interval = Duration::from_millis(250);
+    let seed = start_with(seed_cfg).await;
+    seed.set_local_capability(capability(
+        seed.local_peer_id(),
+        LayerRange { start: 0, end: 16 },
+    ));
+    seed.enable_local_hosting().unwrap();
+
+    let peer_a = start().await;
+    join(&peer_a, &seed, LayerRange { start: 16, end: 32 }).await;
+
+    let peer_a_id = peer_a.local_peer_id().clone();
+    let orig_remote = seed
+        .transport()
+        .remote_addr(&peer_a_id)
+        .expect("live QUIC remote addr");
+    let orig_listen = seed
+        .registry()
+        .capability_of(&peer_a_id)
+        .expect("registered capability")
+        .listen_addr;
+    assert!(seed.should_ignore_lan_beacon_peer(&peer_a_id));
+
+    // Send a spoofed UDP beacon claiming peer_a moved to port 65534.
+    let spoofed = LanBeacon {
+        peer_id: peer_a_id.clone(),
+        listen_port: 65534,
+        wire_version: WIRE_VERSION,
+        vocab_fingerprint: 0,
+        timestamp_ms: now_unix_ms(),
+        nonce: 999,
+        admission_tag_hex: None,
+    };
+    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    sender
+        .send_to(spoofed.encode().as_bytes(), target)
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(seed.transport().is_connected(&peer_a_id));
+    assert_eq!(seed.transport().remote_addr(&peer_a_id), Some(orig_remote));
+    assert_eq!(
+        seed.registry()
+            .capability_of(&peer_a_id)
+            .expect("still registered")
+            .listen_addr,
+        orig_listen
+    );
+
+    peer_a.shutdown().await;
+    seed.shutdown().await;
+}
+
+#[tokio::test]
+async fn lan_discovery_with_admission_finds_peers_and_rejects_wrong_secret() {
+    let port = free_udp_port();
+    let make_cfg = |key: u8| {
+        let mut cfg = fast_cfg();
+        cfg.lan_discovery = true;
+        cfg.lan_discovery_port = port;
+        cfg.lan_discovery_interval = Duration::from_millis(250);
+        cfg.admission = Some(AdmissionConfig {
+            secret_key: [key; 32],
+            max_clock_skew: Duration::from_secs(30),
+        });
+        cfg
+    };
+
+    let a = start_with(make_cfg(77)).await;
+    let b = start_with(make_cfg(77)).await;
+    let rogue = start_with(make_cfg(88)).await;
+
+    a.set_local_capability(capability(
+        a.local_peer_id(),
+        LayerRange { start: 0, end: 16 },
+    ));
+    b.set_local_capability(capability(
+        b.local_peer_id(),
+        LayerRange { start: 16, end: 32 },
+    ));
+    rogue.set_local_capability(capability(
+        rogue.local_peer_id(),
+        LayerRange { start: 0, end: 32 },
+    ));
+    a.enable_local_hosting().unwrap();
+    b.enable_local_hosting().unwrap();
+    rogue.enable_local_hosting().unwrap();
+
+    wait_until("authenticated LAN peers discover each other", || {
+        a.route(32).is_ok() && b.route(32).is_ok()
+    })
+    .await;
+
+    assert!(a.transport().is_connected(b.local_peer_id()));
+    assert!(!a.registry().contains(rogue.local_peer_id()));
+    assert!(!b.registry().contains(rogue.local_peer_id()));
+    assert!(!rogue.registry().contains(a.local_peer_id()));
+
+    rogue.shutdown().await;
+    b.shutdown().await;
+    a.shutdown().await;
+}

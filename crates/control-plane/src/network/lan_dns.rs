@@ -4,7 +4,7 @@
 //! Both discovery paths produce unauthenticated dial hints only: peers must
 //! still pass pinned-identity TLS, admission proofs, and allowlist validation.
 
-use super::admission::{admission_tag, constant_time_tag_eq, hex_decode, hex_encode};
+use super::admission::{constant_time_tag_eq, hex_decode, hex_encode, lan_beacon_tag};
 use super::{
     lock, now_unix_ms, short, ControlPlaneNetwork, DEFAULT_QUIC_PORT, DIAL_BACKOFF,
     LAN_BEACON_MAGIC,
@@ -159,9 +159,10 @@ pub async fn sweep_lan_beacons(
             let Some(decoded) = hex_decode(tag_hex) else {
                 continue;
             };
-            let expected = admission_tag(
+            let expected = lan_beacon_tag(
                 secret_key,
                 &beacon.peer_id,
+                beacon.listen_port,
                 beacon.wire_version,
                 beacon.vocab_fingerprint,
                 beacon.timestamp_ms,
@@ -284,7 +285,7 @@ fn build_dns_resolver() -> Result<TokioResolver, String> {
     }
 }
 impl ControlPlaneNetwork {
-    fn local_lan_beacon(&self) -> Option<LanBeacon> {
+    pub(super) fn local_lan_beacon(&self) -> Option<LanBeacon> {
         let local = self.local.read().ok()?;
         let capability = local.capability.as_ref();
         let vocab_fingerprint = capability
@@ -294,9 +295,10 @@ impl ControlPlaneNetwork {
         let timestamp_ms = now_unix_ms();
         let nonce = self.nonce.fetch_add(1, Ordering::Relaxed);
         let admission_tag_hex = self.admission.as_ref().map(|admission| {
-            let tag = admission_tag(
+            let tag = lan_beacon_tag(
                 &admission.secret_key,
                 self.local_peer_id(),
+                port,
                 WIRE_VERSION,
                 vocab_fingerprint,
                 timestamp_ms,
@@ -313,6 +315,50 @@ impl ControlPlaneNetwork {
             nonce,
             admission_tag_hex,
         })
+    }
+
+    pub(super) fn verify_lan_beacon_admission(&self, beacon: &LanBeacon) -> bool {
+        let Some(admission) = self.admission.as_ref() else {
+            return true;
+        };
+        let now = now_unix_ms();
+        let age = now.abs_diff(beacon.timestamp_ms);
+        if age > admission.max_clock_skew.as_millis() as u64 {
+            return false;
+        }
+        let Some(tag_hex) = beacon.admission_tag_hex.as_deref() else {
+            return false;
+        };
+        let Some(decoded) = hex_decode(tag_hex) else {
+            return false;
+        };
+        let expected = lan_beacon_tag(
+            &admission.secret_key,
+            &beacon.peer_id,
+            beacon.listen_port,
+            beacon.wire_version,
+            beacon.vocab_fingerprint,
+            beacon.timestamp_ms,
+            beacon.nonce,
+        );
+        if !constant_time_tag_eq(&decoded, &expected) {
+            return false;
+        }
+        self.record_admission_nonce_at(
+            &beacon.peer_id,
+            beacon.timestamp_ms,
+            beacon.nonce,
+            admission.max_clock_skew,
+            now,
+        )
+    }
+
+    pub(super) fn should_ignore_lan_beacon_peer(&self, peer_id: &str) -> bool {
+        self.local_register().is_none()
+            || self.transport.is_connected(peer_id)
+            || self.registry.contains(peer_id)
+            || lock(&self.mesh).contains(peer_id)
+            || !self.registry.is_allowed_peer(peer_id)
     }
 
     fn try_claim_dns_dial(&self, addr: SocketAddr) -> bool {
@@ -504,28 +550,11 @@ impl ControlPlaneNetwork {
                     if beacon.wire_version != WIRE_VERSION || beacon.peer_id == *net.local_peer_id() {
                         continue;
                     }
-                    if let Some(admission) = net.admission.as_ref() {
-                        let age = now_unix_ms().abs_diff(beacon.timestamp_ms);
-                        if age > admission.max_clock_skew.as_millis() as u64 {
-                            continue;
-                        }
-                        let Some(tag_hex) = beacon.admission_tag_hex.as_deref() else {
-                            continue;
-                        };
-                        let Some(decoded) = hex_decode(tag_hex) else {
-                            continue;
-                        };
-                        let expected = admission_tag(
-                            &admission.secret_key,
-                            &beacon.peer_id,
-                            beacon.wire_version,
-                            beacon.vocab_fingerprint,
-                            beacon.timestamp_ms,
-                            beacon.nonce,
-                        );
-                        if !constant_time_tag_eq(&decoded, &expected) {
-                            continue;
-                        }
+                    if net.should_ignore_lan_beacon_peer(&beacon.peer_id) {
+                        continue;
+                    }
+                    if !net.verify_lan_beacon_admission(&beacon) {
+                        continue;
                     }
 
                     let local_vocab = net
@@ -540,14 +569,7 @@ impl ControlPlaneNetwork {
                     {
                         continue;
                     }
-                    if net.local_register().is_none()
-                        || net.registry.contains(&beacon.peer_id)
-                        || lock(&net.mesh).contains(&beacon.peer_id)
-                        || !net.try_claim_dial(&beacon.peer_id)
-                    {
-                        continue;
-                    }
-                    if !net.registry.is_allowed_peer(&beacon.peer_id) {
+                    if !net.try_claim_dial(&beacon.peer_id) {
                         continue;
                     }
 

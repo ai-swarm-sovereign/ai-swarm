@@ -1,7 +1,10 @@
 //! Shared-secret BLAKE3 cluster admission proofs and dynamic peer-ID allowlist
 //! parsing and file hot-reloading.
 
-use super::{lock, now_unix_ms, ControlPlaneNetwork, ALLOWED_PEERS_RELOAD_INTERVAL};
+use super::{
+    lock, now_unix_ms, ControlPlaneNetwork, ALLOWED_PEERS_RELOAD_INTERVAL,
+    MAX_ADMISSION_REPLAY_CACHE,
+};
 use protocol::serialization::WIRE_VERSION;
 use protocol::{AdmissionProof, PeerId, PeerRegister};
 use sha2::{Digest, Sha256};
@@ -50,18 +53,22 @@ pub struct AllowlistConfig {
 
 pub(super) fn admission_payload(
     peer_id: &str,
+    listen_addr: &str,
     wire_version: u8,
     vocab_fingerprint: u64,
     timestamp_ms: u64,
     nonce: u64,
 ) -> Vec<u8> {
-    format!("harmony-admission|{peer_id}|{wire_version}|{vocab_fingerprint}|{timestamp_ms}|{nonce}")
-        .into_bytes()
+    format!(
+        "harmony-admission-v2|{peer_id}|{listen_addr}|{wire_version}|{vocab_fingerprint}|{timestamp_ms}|{nonce}"
+    )
+    .into_bytes()
 }
 
 pub(super) fn admission_tag(
     secret_key: &[u8; 32],
     peer_id: &str,
+    listen_addr: &str,
     wire_version: u8,
     vocab_fingerprint: u64,
     timestamp_ms: u64,
@@ -71,6 +78,44 @@ pub(super) fn admission_tag(
         secret_key,
         &admission_payload(
             peer_id,
+            listen_addr,
+            wire_version,
+            vocab_fingerprint,
+            timestamp_ms,
+            nonce,
+        ),
+    )
+    .as_bytes()
+}
+
+pub(super) fn lan_beacon_payload(
+    peer_id: &str,
+    listen_port: u16,
+    wire_version: u8,
+    vocab_fingerprint: u64,
+    timestamp_ms: u64,
+    nonce: u64,
+) -> Vec<u8> {
+    format!(
+        "harmony-lan-beacon-v2|{peer_id}|{listen_port}|{wire_version}|{vocab_fingerprint}|{timestamp_ms}|{nonce}"
+    )
+    .into_bytes()
+}
+
+pub(super) fn lan_beacon_tag(
+    secret_key: &[u8; 32],
+    peer_id: &str,
+    listen_port: u16,
+    wire_version: u8,
+    vocab_fingerprint: u64,
+    timestamp_ms: u64,
+    nonce: u64,
+) -> [u8; 32] {
+    *blake3::keyed_hash(
+        secret_key,
+        &lan_beacon_payload(
+            peer_id,
+            listen_port,
             wire_version,
             vocab_fingerprint,
             timestamp_ms,
@@ -153,6 +198,7 @@ impl ControlPlaneNetwork {
     pub(super) fn admission_proof_for(
         &self,
         peer_id: &str,
+        listen_addr: &str,
         vocab_fingerprint: u64,
     ) -> Option<AdmissionProof> {
         let admission = self.admission.as_ref()?;
@@ -161,6 +207,7 @@ impl ControlPlaneNetwork {
         let tag = admission_tag(
             &admission.secret_key,
             peer_id,
+            listen_addr,
             WIRE_VERSION,
             vocab_fingerprint,
             timestamp_ms,
@@ -172,6 +219,34 @@ impl ControlPlaneNetwork {
             nonce,
             tag,
         })
+    }
+
+    pub(super) fn record_admission_nonce_at(
+        &self,
+        peer_id: &str,
+        timestamp_ms: u64,
+        nonce: u64,
+        max_clock_skew: Duration,
+        now_ms: u64,
+    ) -> bool {
+        let ttl_ms = (max_clock_skew.as_millis() as u64).saturating_mul(2);
+        let mut cache = lock(&self.admission_replay_cache);
+        cache.retain(|_, seen_at| now_ms.saturating_sub(*seen_at) <= ttl_ms);
+        let key = (peer_id.to_string(), timestamp_ms, nonce);
+        if cache.contains_key(&key) {
+            return false;
+        }
+        if cache.len() >= MAX_ADMISSION_REPLAY_CACHE {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, seen_at)| *seen_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(key, now_ms);
+        true
     }
 
     pub(super) fn verify_registration_admission(
@@ -193,6 +268,7 @@ impl ControlPlaneNetwork {
         let expected = admission_tag(
             &admission.secret_key,
             peer_id,
+            &reg.capability.listen_addr,
             WIRE_VERSION,
             reg.capability.vocab_fingerprint,
             proof.timestamp_ms,
@@ -200,6 +276,15 @@ impl ControlPlaneNetwork {
         );
         if !constant_time_tag_eq(&proof.tag, &expected) {
             return Err("invalid or missing cluster key (admission proof mismatch)".into());
+        }
+        if !self.record_admission_nonce_at(
+            peer_id,
+            proof.timestamp_ms,
+            proof.nonce,
+            admission.max_clock_skew,
+            now,
+        ) {
+            return Err("replayed cluster key admission proof".into());
         }
         Ok(())
     }

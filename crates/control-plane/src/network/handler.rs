@@ -106,9 +106,6 @@ impl RequestHandler for ControlHandler {
                     );
                 }
                 let net = self.network();
-                let observed = net.as_ref().and_then(|n| n.transport.remote_addr(from));
-                reg.capability.listen_addr =
-                    normalize_listen_addr(&reg.capability.listen_addr, observed);
                 let request_nonce = reg.admission.as_ref().map_or(0, |a| a.nonce);
                 if let Some(net) = net.as_ref() {
                     if !net.registry.is_allowed_peer(from) {
@@ -141,6 +138,9 @@ impl RequestHandler for ControlHandler {
                         "Join rejected: cluster admission state unavailable during startup or shutdown.",
                     );
                 }
+                let observed = net.as_ref().and_then(|n| n.transport.remote_addr(from));
+                reg.capability.listen_addr =
+                    normalize_listen_addr(&reg.capability.listen_addr, observed);
                 match self.registry.register(from, reg) {
                     Ok(()) => {
                         let ack_reason = if let Some(net) = &net {

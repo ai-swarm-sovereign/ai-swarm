@@ -75,9 +75,11 @@ const DEFAULT_LAN_DISCOVERY_PORT: u16 = 7778;
 /// Default QUIC service port used for DNS A/AAAA seeds.
 pub(super) const DEFAULT_QUIC_PORT: u16 = 7777;
 /// Wire header for LAN beacon payloads.
-pub(super) const LAN_BEACON_MAGIC: &str = "harmony-lan-v1";
+pub(super) const LAN_BEACON_MAGIC: &str = "harmony-lan-v2";
 /// Poll interval for dynamic allowlist file reloads.
 pub(super) const ALLOWED_PEERS_RELOAD_INTERVAL: Duration = Duration::from_secs(2);
+/// Maximum `(peer_id, timestamp_ms, nonce)` entries retained in the admission replay cache.
+pub(super) const MAX_ADMISSION_REPLAY_CACHE: usize = 4096;
 
 /// Full configuration for [`ControlPlaneNetwork::start`].
 #[derive(Debug, Clone)]
@@ -197,6 +199,7 @@ pub struct ControlPlaneNetwork {
     last_allowed_file_modified: Mutex<Option<SystemTime>>,
     admission: Option<AdmissionConfig>,
     admitted_peers: Arc<Mutex<HashSet<PeerId>>>,
+    admission_replay_cache: Mutex<HashMap<(PeerId, u64, u64), u64>>,
     receipt_signing_key: SigningKey,
     receipt_verifying_key: VerifyingKey,
     work_receipt_observer: RwLock<Option<WorkReceiptObserver>>,
@@ -286,6 +289,7 @@ impl ControlPlaneNetwork {
             last_allowed_file_modified: Mutex::new(None),
             admission: cfg.admission.clone(),
             admitted_peers,
+            admission_replay_cache: Mutex::new(HashMap::new()),
             receipt_signing_key,
             receipt_verifying_key,
             work_receipt_observer: RwLock::new(None),
@@ -450,7 +454,7 @@ impl ControlPlaneNetwork {
             .map(|l| l.listen_addr.clone())
             .unwrap_or_default();
         let pre_reg = PeerRegister {
-            admission: self.admission_proof_for(&peer_id, 0),
+            admission: self.admission_proof_for(&peer_id, &listen_addr, 0),
             capability: PeerCapability {
                 peer_id,
                 available_ram_mb: 0,
@@ -573,7 +577,11 @@ impl ControlPlaneNetwork {
         let local = self.local.read().ok()?;
         let capability = local.capability.clone()?;
         Some(PeerRegister {
-            admission: self.admission_proof_for(&capability.peer_id, capability.vocab_fingerprint),
+            admission: self.admission_proof_for(
+                &capability.peer_id,
+                &capability.listen_addr,
+                capability.vocab_fingerprint,
+            ),
             capability,
             role: self.cfg.role,
             load: local.load.clone(),
