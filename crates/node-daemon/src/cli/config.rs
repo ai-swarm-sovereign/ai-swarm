@@ -35,7 +35,10 @@ pub struct Config {
     pub candle_model: Option<PathBuf>,
     pub candle_draft_model: Option<PathBuf>,
     pub hf_model: Option<String>,
+    pub hf_revision: Option<String>,
     pub hf_cache_dir: Option<PathBuf>,
+    pub allow_model_symlinks: bool,
+    pub require_model_checksums: bool,
     pub auto_assign_layers: bool,
     pub total_layers: Option<u16>,
     pub lan_discovery: bool,
@@ -224,7 +227,10 @@ impl Default for Config {
             candle_model: None,
             candle_draft_model: None,
             hf_model: None,
+            hf_revision: None,
             hf_cache_dir: None,
+            allow_model_symlinks: false,
+            require_model_checksums: false,
             auto_assign_layers: false,
             total_layers: None,
             lan_discovery: false,
@@ -476,7 +482,17 @@ impl From<CliArgs> for Config {
             candle_model: a.candle_model,
             candle_draft_model: a.candle_draft_model,
             hf_model: a.hf_model,
+            hf_revision: a.hf_revision.or_else(|| {
+                std::env::var("HARMONY_HF_REVISION")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            }),
             hf_cache_dir: a.hf_cache_dir,
+            allow_model_symlinks: a.allow_model_symlinks
+                || env_flag_is_true("HARMONY_ALLOW_MODEL_SYMLINKS"),
+            require_model_checksums: a.require_model_checksums
+                || env_flag_is_true("HARMONY_REQUIRE_MODEL_CHECKSUMS"),
             auto_assign_layers,
             total_layers: a.total_layers,
             lan_discovery,

@@ -68,7 +68,16 @@ impl CandleDrafter {
 
     /// Load a (small) model file as the draft model. Blocking.
     pub fn from_file(path: &Path) -> CResult<Self> {
-        CandleSliceBackend::from_file(path)?.full_model_drafter()
+        Self::from_file_with_security(path, &crate::path_safety::ModelLoadSecurity::default())
+    }
+
+    /// Load a (small) model file as the draft model while enforcing [`ModelLoadSecurity`].
+    pub fn from_file_with_security(
+        path: &Path,
+        security: &crate::path_safety::ModelLoadSecurity,
+    ) -> CResult<Self> {
+        CandleSliceBackend::from_file_with_security(path, CandleDevicePreference::Cpu, security)?
+            .full_model_drafter()
     }
 
     /// Corrupt one token in every `n`-th batch so rejection and rollback get

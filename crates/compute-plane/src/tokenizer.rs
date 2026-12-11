@@ -121,7 +121,38 @@ pub struct HfJsonTokenizer {
 
 impl HfJsonTokenizer {
     pub fn from_file(path: &Path) -> Result<Self> {
-        let inner = tokenizers::Tokenizer::from_file(path)
+        Self::from_file_with_security(path, &crate::path_safety::ModelLoadSecurity::default())
+    }
+
+    /// Load a `tokenizer.json` file while enforcing [`ModelLoadSecurity`] (symlink & `SHA256SUMS` checks).
+    pub fn from_file_with_security(
+        path: &Path,
+        security: &crate::path_safety::ModelLoadSecurity,
+    ) -> Result<Self> {
+        let verified_path = crate::path_safety::validate_single_model_file(path, security)
+            .map_err(|e| ComputeError::Tokenizer(format!("validating {}: {e}", path.display())))?;
+        if let Some(parent) = path.parent() {
+            let manifest = crate::path_safety::load_sha256sums_from_dir(parent, security)
+                .map_err(|e| ComputeError::Tokenizer(format!("loading SHA256SUMS: {e}")))?;
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                crate::path_safety::verify_file_checksum_against_manifest(
+                    name,
+                    &verified_path,
+                    manifest.as_ref(),
+                    security.require_checksums,
+                    false,
+                )
+                .map_err(|e| {
+                    ComputeError::Tokenizer(format!("verifying {}: {e}", path.display()))
+                })?;
+            }
+        } else if security.require_checksums {
+            return Err(ComputeError::Tokenizer(format!(
+                "cannot verify SHA256SUMS for {} without parent directory",
+                path.display()
+            )));
+        }
+        let inner = tokenizers::Tokenizer::from_file(&verified_path)
             .map_err(|e| ComputeError::Tokenizer(format!("loading {}: {e}", path.display())))?;
         Ok(Self::from_tokenizer(inner))
     }
@@ -219,8 +250,18 @@ impl SwarmTokenizer for HfJsonTokenizer {
 /// The tokenizer for `--tokenizer-path`: the HF file when given, otherwise
 /// the byte fallback.
 pub fn load_tokenizer(path: Option<&Path>) -> Result<Arc<dyn SwarmTokenizer>> {
+    load_tokenizer_with_security(path, &crate::path_safety::ModelLoadSecurity::default())
+}
+
+/// Load a tokenizer while enforcing [`ModelLoadSecurity`].
+pub fn load_tokenizer_with_security(
+    path: Option<&Path>,
+    security: &crate::path_safety::ModelLoadSecurity,
+) -> Result<Arc<dyn SwarmTokenizer>> {
     match path {
-        Some(path) => Ok(Arc::new(HfJsonTokenizer::from_file(path)?)),
+        Some(path) => Ok(Arc::new(HfJsonTokenizer::from_file_with_security(
+            path, security,
+        )?)),
         None => Ok(Arc::new(ByteFallbackTokenizer::new())),
     }
 }

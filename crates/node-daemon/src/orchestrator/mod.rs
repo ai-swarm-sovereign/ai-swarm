@@ -25,7 +25,7 @@ use crate::cli::Config;
 use crate::client::{ClientConfig, GenerationReport, SwarmClient};
 use crate::handler::{HandlerStats, NodeHandler, SharedEngine};
 use crate::http_api::{spawn_http_api_with_tls, HttpApiState, HttpTlsConfig};
-use crate::lora_sync::{load_adapters_from_dir, AdapterStore};
+use crate::lora_sync::{load_adapters_from_dir_with_security, AdapterStore};
 use crate::profiler::{HardwareProfile, ResourcePledge};
 use crate::rag::{self, KnowledgeState};
 use crate::rlm_dispatch::DeepResearchReport;
@@ -174,6 +174,11 @@ fn validate(config: &Config) -> Result<()> {
     }
     if config.total_layers == Some(0) {
         bail!("--total-layers must be positive");
+    }
+    if let Some(repo) = config.hf_model.as_deref() {
+        let _ = crate::hf_fetch::parse_hf_model_spec(repo, config.hf_revision.as_deref())?;
+    } else if config.hf_revision.is_some() {
+        bail!("--hf-revision requires --hf-model");
     }
     if config.air_gapped {
         for seed in &config.dns_seed {
@@ -354,15 +359,20 @@ impl Orchestrator {
         let embedder = rag::build_embedder(&config).await?;
         if config.tokenizer_path.is_none() {
             if let Some(repo_id) = &config.hf_model {
-                let metadata = crate::hf_fetch::prepare_model_metadata_with_air_gapped(
+                let metadata = crate::hf_fetch::prepare_model_metadata_with_options(
                     repo_id,
                     config.hf_cache_dir.as_deref(),
-                    config.air_gapped,
+                    crate::hf_fetch::HfFetchOptions {
+                        revision: config.hf_revision.as_deref(),
+                        allow_symlinks: config.allow_model_symlinks,
+                        require_checksums: config.require_model_checksums,
+                        air_gapped: config.air_gapped,
+                    },
                 )
                 .await
                 .with_context(|| format!("preparing Hugging Face model metadata for {repo_id}"))?;
                 let hf_tok = metadata.cache_dir.join("tokenizer.json");
-                if hf_tok.is_file() {
+                if tokio::fs::symlink_metadata(&hf_tok).await.is_ok() {
                     config.tokenizer_path = Some(hf_tok);
                 }
             }
@@ -478,10 +488,17 @@ impl Orchestrator {
             .saturating_mul(1024 * 1024);
         let adapter_store = Arc::new(AdapterStore::new(adapter_cache_bytes));
         if let Some(dir) = config.lora_dir.clone() {
-            let loaded = tokio::task::spawn_blocking(move || load_adapters_from_dir(&dir))
-                .await
-                .context("LoRA directory loading task panicked")?
-                .context("loading --lora-dir adapters")?;
+            let lora_sec = compute_plane::ModelLoadSecurity {
+                allow_symlinks: config.allow_model_symlinks,
+                containment_root: Some(dir.clone()),
+                require_checksums: config.require_model_checksums,
+            };
+            let loaded = tokio::task::spawn_blocking(move || {
+                load_adapters_from_dir_with_security(&dir, &lora_sec)
+            })
+            .await
+            .context("LoRA directory loading task panicked")?
+            .context("loading --lora-dir adapters")?;
             for (desc, raw) in loaded {
                 info!(
                     adapter = %desc.adapter_id,

@@ -2,14 +2,36 @@
 //! `config.json`, `tokenizer.json`, and only the `.safetensors` shards
 //! required for this node's assigned [`LayerRange`].
 
+#[path = "hf_fetch_io.rs"]
+mod io;
+
 use anyhow::{anyhow, bail, Context, Result};
-use compute_plane::CandleConfig;
+use compute_plane::{
+    is_valid_safetensors_filename, validate_contained_file_with_security, CandleConfig,
+    ModelLoadSecurity, SHA256SUMS_FILENAMES,
+};
+#[cfg(test)]
+pub(crate) use io::is_allowed_hf_redirect_url;
+use io::{
+    build_hf_client, download_if_missing_with_options, ensure_shard_downloaded,
+    load_manifest_async, resolve_needed_shards, verify_cached_artifact,
+};
 use protocol::LayerRange;
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 const HF_BASE_URL: &str = "https://huggingface.co";
+
+/// Options controlling Hugging Face artifact downloads, revision pinning, and security checks.
+#[derive(Debug, Clone, Default)]
+pub struct HfFetchOptions<'a> {
+    pub revision: Option<&'a str>,
+    pub allow_symlinks: bool,
+    pub require_checksums: bool,
+    pub air_gapped: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct HfModelMetadata {
@@ -24,10 +46,13 @@ pub async fn prepare_model_metadata(
     repo_id: &str,
     cache_root: Option<&Path>,
 ) -> Result<HfModelMetadata> {
-    prepare_model_metadata_with_air_gapped(
+    prepare_model_metadata_with_options(
         repo_id,
         cache_root,
-        crate::cli::config::env_flag_is_true("HARMONY_AIR_GAPPED"),
+        HfFetchOptions {
+            air_gapped: crate::cli::config::env_flag_is_true("HARMONY_AIR_GAPPED"),
+            ..HfFetchOptions::default()
+        },
     )
     .await
 }
@@ -38,8 +63,24 @@ pub async fn prepare_model_metadata_with_air_gapped(
     cache_root: Option<&Path>,
     air_gapped: bool,
 ) -> Result<HfModelMetadata> {
-    prepare_model_metadata_with_base_and_air_gapped(repo_id, cache_root, HF_BASE_URL, air_gapped)
-        .await
+    prepare_model_metadata_with_options(
+        repo_id,
+        cache_root,
+        HfFetchOptions {
+            air_gapped,
+            ..HfFetchOptions::default()
+        },
+    )
+    .await
+}
+
+/// Prepare model metadata with explicit revision pinning, symlink containment, and checksum options.
+pub async fn prepare_model_metadata_with_options(
+    repo_id: &str,
+    cache_root: Option<&Path>,
+    opts: HfFetchOptions<'_>,
+) -> Result<HfModelMetadata> {
+    prepare_model_metadata_with_base_and_options(repo_id, cache_root, HF_BASE_URL, opts).await
 }
 
 pub async fn fetch_slice_artifacts(
@@ -48,15 +89,17 @@ pub async fn fetch_slice_artifacts(
     range: LayerRange,
     total_layers: u16,
 ) -> Result<PathBuf> {
-    fetch_slice_artifacts_with_p2p_and_base_and_air_gapped(
+    fetch_slice_artifacts_with_options(
         repo_id,
         cache_root,
         range,
         total_layers,
-        HF_BASE_URL,
         false,
         None,
-        crate::cli::config::env_flag_is_true("HARMONY_AIR_GAPPED"),
+        HfFetchOptions {
+            air_gapped: crate::cli::config::env_flag_is_true("HARMONY_AIR_GAPPED"),
+            ..HfFetchOptions::default()
+        },
     )
     .await
 }
@@ -70,15 +113,17 @@ pub async fn fetch_slice_artifacts_for_early_exit(
     total_layers: u16,
     early_exit_enabled: bool,
 ) -> Result<PathBuf> {
-    fetch_slice_artifacts_with_p2p_and_base_and_air_gapped(
+    fetch_slice_artifacts_with_options(
         repo_id,
         cache_root,
         range,
         total_layers,
-        HF_BASE_URL,
         early_exit_enabled,
         None,
-        crate::cli::config::env_flag_is_true("HARMONY_AIR_GAPPED"),
+        HfFetchOptions {
+            air_gapped: crate::cli::config::env_flag_is_true("HARMONY_AIR_GAPPED"),
+            ..HfFetchOptions::default()
+        },
     )
     .await
 }
@@ -93,14 +138,17 @@ pub async fn fetch_slice_artifacts_with_p2p(
     early_exit_enabled: bool,
     p2p_net: Option<&control_plane::ControlPlaneNetwork>,
 ) -> Result<PathBuf> {
-    fetch_slice_artifacts_with_p2p_and_air_gapped(
+    fetch_slice_artifacts_with_options(
         repo_id,
         cache_root,
         range,
         total_layers,
         early_exit_enabled,
         p2p_net,
-        crate::cli::config::env_flag_is_true("HARMONY_AIR_GAPPED"),
+        HfFetchOptions {
+            air_gapped: crate::cli::config::env_flag_is_true("HARMONY_AIR_GAPPED"),
+            ..HfFetchOptions::default()
+        },
     )
     .await
 }
@@ -115,7 +163,32 @@ pub async fn fetch_slice_artifacts_with_p2p_and_air_gapped(
     p2p_net: Option<&control_plane::ControlPlaneNetwork>,
     air_gapped: bool,
 ) -> Result<PathBuf> {
-    fetch_slice_artifacts_with_p2p_and_base_and_air_gapped(
+    fetch_slice_artifacts_with_options(
+        repo_id,
+        cache_root,
+        range,
+        total_layers,
+        early_exit_enabled,
+        p2p_net,
+        HfFetchOptions {
+            air_gapped,
+            ..HfFetchOptions::default()
+        },
+    )
+    .await
+}
+
+/// Fetch slice artifacts with P2P weight swarming, revision pinning, symlink policy, and SHA-256 verification.
+pub async fn fetch_slice_artifacts_with_options(
+    repo_id: &str,
+    cache_root: Option<&Path>,
+    range: LayerRange,
+    total_layers: u16,
+    early_exit_enabled: bool,
+    p2p_net: Option<&control_plane::ControlPlaneNetwork>,
+    opts: HfFetchOptions<'_>,
+) -> Result<PathBuf> {
+    fetch_slice_artifacts_with_p2p_and_base_and_options(
         repo_id,
         cache_root,
         range,
@@ -123,7 +196,7 @@ pub async fn fetch_slice_artifacts_with_p2p_and_air_gapped(
         HF_BASE_URL,
         early_exit_enabled,
         p2p_net,
-        air_gapped,
+        opts,
     )
     .await
 }
@@ -134,55 +207,170 @@ async fn prepare_model_metadata_with_base(
     cache_root: Option<&Path>,
     base_url: &str,
 ) -> Result<HfModelMetadata> {
-    prepare_model_metadata_with_base_and_air_gapped(repo_id, cache_root, base_url, false).await
+    prepare_model_metadata_with_base_and_options(
+        repo_id,
+        cache_root,
+        base_url,
+        HfFetchOptions::default(),
+    )
+    .await
 }
 
+#[cfg(test)]
 async fn prepare_model_metadata_with_base_and_air_gapped(
     repo_id: &str,
     cache_root: Option<&Path>,
     base_url: &str,
     air_gapped: bool,
 ) -> Result<HfModelMetadata> {
-    validate_repo_id(repo_id)?;
-    let cache_dir = model_cache_dir(repo_id, cache_root)?;
-    let client = if air_gapped {
+    prepare_model_metadata_with_base_and_options(
+        repo_id,
+        cache_root,
+        base_url,
+        HfFetchOptions {
+            air_gapped,
+            ..HfFetchOptions::default()
+        },
+    )
+    .await
+}
+
+fn cache_security(
+    cache_dir: &Path,
+    cache_root: Option<&Path>,
+    opts: &HfFetchOptions<'_>,
+) -> ModelLoadSecurity {
+    ModelLoadSecurity {
+        allow_symlinks: opts.allow_symlinks,
+        containment_root: Some(cache_root.unwrap_or(cache_dir).to_path_buf()),
+        require_checksums: opts.require_checksums,
+    }
+}
+
+async fn prepare_model_metadata_with_base_and_options(
+    repo_id: &str,
+    cache_root: Option<&Path>,
+    base_url: &str,
+    opts: HfFetchOptions<'_>,
+) -> Result<HfModelMetadata> {
+    let (clean_repo, resolved_rev) = parse_hf_model_spec(repo_id, opts.revision)?;
+    let cache_dir = model_cache_dir_for_revision(&clean_repo, resolved_rev.as_deref(), cache_root)?;
+    let security = cache_security(&cache_dir, cache_root, &opts);
+    let client = if opts.air_gapped {
         None
     } else {
+        if resolved_rev
+            .as_deref()
+            .is_none_or(|rev| !is_commit_sha_hex(rev))
+        {
+            tracing::warn!(
+                repo = %clean_repo,
+                revision = resolved_rev.as_deref().unwrap_or("main"),
+                "fetching Hugging Face model without a 40-char commit SHA; pass --hf-revision <SHA> or --hf-model org/repo@<SHA> to pin immutable weights"
+            );
+        }
         Some(build_hf_client()?)
     };
 
-    download_if_missing(
+    if opts.require_checksums && client.is_some() {
+        let mut has_local_sums = false;
+        for name in SHA256SUMS_FILENAMES {
+            if tokio::fs::symlink_metadata(cache_dir.join(name))
+                .await
+                .is_ok()
+            {
+                has_local_sums = true;
+                break;
+            }
+        }
+        if !has_local_sums {
+            let fetched_primary = download_if_missing_with_options(
+                client.as_ref(),
+                base_url,
+                &clean_repo,
+                resolved_rev.as_deref(),
+                "SHA256SUMS",
+                &cache_dir,
+                true,
+                &security,
+                None,
+            )
+            .await
+            .context("probing SHA256SUMS")?;
+            if !fetched_primary {
+                let _ = download_if_missing_with_options(
+                    client.as_ref(),
+                    base_url,
+                    &clean_repo,
+                    resolved_rev.as_deref(),
+                    "SHA256SUMS.txt",
+                    &cache_dir,
+                    true,
+                    &security,
+                    None,
+                )
+                .await
+                .context("probing SHA256SUMS.txt")?;
+            }
+        }
+    }
+
+    let manifest = if tokio::fs::try_exists(&cache_dir).await.unwrap_or(false) {
+        load_manifest_async(&cache_dir, &security).await?
+    } else {
+        None
+    };
+
+    download_if_missing_with_options(
         client.as_ref(),
         base_url,
-        repo_id,
+        &clean_repo,
+        resolved_rev.as_deref(),
         "config.json",
         &cache_dir,
         false,
+        &security,
+        manifest.as_ref(),
     )
     .await
     .context("downloading config.json")?;
-    download_if_missing(
+    download_if_missing_with_options(
         client.as_ref(),
         base_url,
-        repo_id,
+        &clean_repo,
+        resolved_rev.as_deref(),
         "tokenizer.json",
         &cache_dir,
         false,
+        &security,
+        manifest.as_ref(),
     )
     .await
     .context("downloading tokenizer.json")?;
-    let has_index = download_if_missing(
+    let has_index = download_if_missing_with_options(
         client.as_ref(),
         base_url,
-        repo_id,
+        &clean_repo,
+        resolved_rev.as_deref(),
         "model.safetensors.index.json",
         &cache_dir,
         true,
+        &security,
+        manifest.as_ref(),
     )
     .await
     .context("probing model.safetensors.index.json")?;
 
-    let cfg_text = tokio::fs::read_to_string(cache_dir.join("config.json"))
+    let dir_for_cfg = cache_dir.clone();
+    let sec_for_cfg = security.clone();
+    let verified_cfg = tokio::task::spawn_blocking(move || {
+        validate_contained_file_with_security(&dir_for_cfg, "config.json", &sec_for_cfg)
+    })
+    .await
+    .context("config validation task panicked")?
+    .map_err(|e| anyhow!(e.to_string()))?;
+
+    let cfg_text = tokio::fs::read_to_string(&verified_cfg)
         .await
         .context("reading cached config.json")?;
     let cfg = CandleConfig::from_hf_json(&cfg_text).map_err(|e| anyhow!(e.to_string()))?;
@@ -205,7 +393,7 @@ async fn fetch_slice_artifacts_with_base(
     base_url: &str,
     include_exit_head: bool,
 ) -> Result<PathBuf> {
-    fetch_slice_artifacts_with_p2p_and_base_and_air_gapped(
+    fetch_slice_artifacts_with_p2p_and_base_and_options(
         repo_id,
         cache_root,
         range,
@@ -213,11 +401,12 @@ async fn fetch_slice_artifacts_with_base(
         base_url,
         include_exit_head,
         None,
-        false,
+        HfFetchOptions::default(),
     )
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn fetch_slice_artifacts_with_p2p_and_base_and_air_gapped(
     repo_id: &str,
@@ -229,65 +418,83 @@ async fn fetch_slice_artifacts_with_p2p_and_base_and_air_gapped(
     p2p_net: Option<&control_plane::ControlPlaneNetwork>,
     air_gapped: bool,
 ) -> Result<PathBuf> {
-    validate_repo_id(repo_id)?;
+    fetch_slice_artifacts_with_p2p_and_base_and_options(
+        repo_id,
+        cache_root,
+        range,
+        total_layers,
+        base_url,
+        include_exit_head,
+        p2p_net,
+        HfFetchOptions {
+            air_gapped,
+            ..HfFetchOptions::default()
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_slice_artifacts_with_p2p_and_base_and_options(
+    repo_id: &str,
+    cache_root: Option<&Path>,
+    range: LayerRange,
+    total_layers: u16,
+    base_url: &str,
+    include_exit_head: bool,
+    p2p_net: Option<&control_plane::ControlPlaneNetwork>,
+    opts: HfFetchOptions<'_>,
+) -> Result<PathBuf> {
+    let (clean_repo, resolved_rev) = parse_hf_model_spec(repo_id, opts.revision)?;
     if !range.is_valid() {
         bail!("invalid layer range {}..{}", range.start, range.end);
     }
-
     let metadata =
-        prepare_model_metadata_with_base_and_air_gapped(repo_id, cache_root, base_url, air_gapped)
+        prepare_model_metadata_with_base_and_options(repo_id, cache_root, base_url, opts.clone())
             .await?;
-    let client = if air_gapped {
-        None
-    } else {
-        Some(build_hf_client()?)
-    };
-
-    let shards = if metadata.has_index {
-        let index_path = metadata.cache_dir.join("model.safetensors.index.json");
-        let index_text = tokio::fs::read_to_string(&index_path)
-            .await
-            .with_context(|| format!("reading {}", index_path.display()))?;
-        needed_shards_for_range(&index_text, range, total_layers, include_exit_head)?
-    } else {
-        vec!["model.safetensors".to_string()]
-    };
+    let security = cache_security(&metadata.cache_dir, cache_root, &opts);
+    let client = (!opts.air_gapped).then(build_hf_client).transpose()?;
+    let manifest = load_manifest_async(&metadata.cache_dir, &security).await?;
+    let shards =
+        resolve_needed_shards(&metadata, &security, range, total_layers, include_exit_head).await?;
 
     for shard in shards {
-        if !control_plane::is_valid_shard_name(&shard) {
+        if !control_plane::is_valid_shard_name(&shard) || !is_valid_safetensors_filename(&shard) {
             bail!("invalid shard filename '{shard}'");
         }
         let target = metadata.cache_dir.join(&shard);
-        let exists = tokio::fs::try_exists(&target)
-            .await
-            .with_context(|| format!("checking {}", target.display()))?;
-        if !exists {
-            let fetched_p2p = match p2p_net {
-                Some(net) => match net.fetch_shard_p2p(repo_id, &shard, &target).await {
-                    Ok(hit) => hit,
-                    Err(e) => {
-                        tracing::debug!(shard = %shard, error = %e, "P2P shard fetch missed; falling back to HF HTTP");
-                        false
-                    }
-                },
-                None => false,
-            };
-            if !fetched_p2p {
-                download_if_missing(
+        match tokio::fs::symlink_metadata(&target).await {
+            Ok(_) => {
+                verify_cached_artifact(
+                    &metadata.cache_dir,
+                    &shard,
+                    &security,
+                    manifest.as_ref(),
+                    opts.require_checksums,
+                    true,
+                )
+                .await?;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                ensure_shard_downloaded(
+                    p2p_net,
                     client.as_ref(),
                     base_url,
-                    repo_id,
+                    &clean_repo,
+                    resolved_rev.as_deref(),
                     &shard,
                     &metadata.cache_dir,
-                    false,
+                    &target,
+                    &security,
+                    manifest.as_ref(),
                 )
-                .await
-                .with_context(|| format!("downloading required shard {shard}"))?;
+                .await?;
             }
+            Err(err) => return Err(err).with_context(|| format!("checking {}", target.display())),
         }
         if let Some(net) = p2p_net {
             let catalog = net.shard_catalog().clone();
-            let repo = repo_id.to_string();
+            let repo = clean_repo.clone();
             let shard_name = shard.clone();
             let path = target.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -318,7 +525,9 @@ pub(crate) fn needed_shards_for_range(
         let Some(shard_name) = shard.as_str() else {
             continue;
         };
-        if !control_plane::is_valid_shard_name(shard_name) {
+        if !control_plane::is_valid_shard_name(shard_name)
+            || !is_valid_safetensors_filename(shard_name)
+        {
             bail!(
                 "invalid shard filename '{shard_name}' for tensor '{tensor}' in model.safetensors.index.json"
             );
@@ -392,11 +601,82 @@ pub(crate) fn validate_repo_id(repo_id: &str) -> Result<&str> {
     Ok(repo_id)
 }
 
+pub(crate) fn validate_hf_revision(rev: &str) -> Result<&str> {
+    if rev.is_empty()
+        || rev == "."
+        || rev == ".."
+        || rev.contains("..")
+        || rev.len() > 128
+        || !rev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        bail!("invalid Hugging Face revision '{rev}': expected commit SHA, tag, or branch");
+    }
+    Ok(rev)
+}
+
+pub(crate) fn is_commit_sha_hex(rev: &str) -> bool {
+    rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn parse_hf_model_spec(
+    raw: &str,
+    explicit_revision: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    if raw.trim().is_empty() {
+        bail!("--hf-model must not be empty");
+    }
+    let (repo_part, inline_rev) = match raw.split_once('@') {
+        Some((repo, rev)) => {
+            validate_hf_revision(rev)?;
+            (repo, Some(rev))
+        }
+        None => (raw, None),
+    };
+    validate_repo_id(repo_part)?;
+    let resolved_rev = match (inline_rev, explicit_revision) {
+        (Some(inl), Some(exp)) => {
+            validate_hf_revision(exp)?;
+            if inl != exp {
+                bail!(
+                    "conflicting Hugging Face revisions: '{inl}' in --hf-model vs '{exp}' in --hf-revision"
+                );
+            }
+            Some(inl.to_string())
+        }
+        (Some(inl), None) => Some(inl.to_string()),
+        (None, Some(exp)) => {
+            validate_hf_revision(exp)?;
+            Some(exp.to_string())
+        }
+        (None, None) => None,
+    };
+    Ok((repo_part.to_string(), resolved_rev))
+}
+
+#[cfg(test)]
 fn model_cache_dir(repo_id: &str, cache_root: Option<&Path>) -> Result<PathBuf> {
+    model_cache_dir_for_revision(repo_id, None, cache_root)
+}
+
+fn model_cache_dir_for_revision(
+    repo_id: &str,
+    revision: Option<&str>,
+    cache_root: Option<&Path>,
+) -> Result<PathBuf> {
     let root = cache_root
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(".hf-cache"));
-    Ok(root.join(sanitize_repo_id(repo_id)?))
+    let base = sanitize_repo_id(repo_id)?;
+    let dir_name = match revision {
+        Some(rev) => {
+            validate_hf_revision(rev)?;
+            format!("{base}-{rev}")
+        }
+        None => base,
+    };
+    Ok(root.join(dir_name))
 }
 
 fn sanitize_repo_id(repo_id: &str) -> Result<String> {
@@ -414,136 +694,12 @@ fn sanitize_repo_id(repo_id: &str) -> Result<String> {
 fn is_allowed_artifact_rel_path(rel_path: &str) -> bool {
     matches!(
         rel_path,
-        "config.json" | "tokenizer.json" | "model.safetensors.index.json"
-    ) || control_plane::is_valid_shard_name(rel_path)
-}
-
-/// Return `true` when `url` is an HTTPS Hugging Face Hub or CDN/LFS/Xet redirect target.
-pub(crate) fn is_allowed_hf_redirect_url(url: &reqwest::Url) -> bool {
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
-        return false;
-    }
-    let Some(raw_host) = url.host_str() else {
-        return false;
-    };
-    let host = raw_host
-        .trim_matches(['[', ']'])
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
-        return false;
-    }
-    host == "huggingface.co"
-        || host.ends_with(".huggingface.co")
-        || host == "hf.co"
-        || host.ends_with(".hf.co")
-}
-
-pub(crate) fn build_hf_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10 {
-                return attempt.error("too many Hugging Face redirects");
-            }
-            if is_allowed_hf_redirect_url(attempt.url()) {
-                attempt.follow()
-            } else {
-                let msg = format!(
-                    "blocked Hugging Face redirect to disallowed target {}://{}",
-                    attempt.url().scheme(),
-                    attempt.url().host_str().unwrap_or("<unknown>")
-                );
-                attempt.error(msg)
-            }
-        }))
-        .build()
-        .context("building Hugging Face HTTP client")
-}
-
-fn hf_url(base: &str, repo_id: &str, rel_path: &str) -> String {
-    format!(
-        "{}/{}/resolve/main/{}",
-        base.trim_end_matches('/'),
-        repo_id.trim_matches('/'),
-        rel_path
-    )
-}
-
-async fn download_if_missing(
-    client: Option<&reqwest::Client>,
-    base_url: &str,
-    repo_id: &str,
-    rel_path: &str,
-    cache_dir: &Path,
-    optional: bool,
-) -> Result<bool> {
-    validate_repo_id(repo_id)?;
-    if !is_allowed_artifact_rel_path(rel_path) {
-        bail!("refusing unsafe Hugging Face artifact path '{rel_path}'");
-    }
-    let target = cache_dir.join(rel_path);
-    if tokio::fs::try_exists(&target)
-        .await
-        .with_context(|| format!("checking {}", target.display()))?
-    {
-        return Ok(true);
-    }
-
-    let Some(client) = client else {
-        if optional
-            && rel_path == "model.safetensors.index.json"
-            && tokio::fs::try_exists(cache_dir.join("model.safetensors"))
-                .await
-                .unwrap_or(false)
-        {
-            return Ok(false);
-        }
-        bail!(
-            "--air-gapped mode blocks outbound Hugging Face HTTP download for '{repo_id}/{rel_path}'; pre-populate --hf-cache-dir or pass --candle-model"
-        );
-    };
-
-    let url = hf_url(base_url, repo_id, rel_path);
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .with_context(|| format!("requesting {url}"))?;
-
-    if response.status() == reqwest::StatusCode::NOT_FOUND && optional {
-        return Ok(false);
-    }
-
-    if !response.status().is_success() {
-        bail!("{} returned HTTP {}", url, response.status());
-    }
-
-    let bytes = response
-        .bytes()
-        .await
-        .with_context(|| format!("reading response body for {url}"))?;
-
-    write_atomic(&target, &bytes).await?;
-    Ok(true)
-}
-
-async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let path = path.to_path_buf();
-    let data = bytes.to_vec();
-    tokio::task::spawn_blocking(move || {
-        let parent = path
-            .parent()
-            .ok_or_else(|| anyhow!("no parent directory for {}", path.display()))?;
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-        let part = path.with_extension("part");
-        std::fs::write(&part, data).with_context(|| format!("writing {}", part.display()))?;
-        std::fs::rename(&part, &path)
-            .with_context(|| format!("renaming {} -> {}", part.display(), path.display()))?;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await
-    .context("atomic cache write task panicked")?
+        "config.json"
+            | "tokenizer.json"
+            | "model.safetensors.index.json"
+            | "SHA256SUMS"
+            | "SHA256SUMS.txt"
+    ) || (control_plane::is_valid_shard_name(rel_path) && is_valid_safetensors_filename(rel_path))
 }
 
 #[cfg(test)]

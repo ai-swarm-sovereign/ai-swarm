@@ -21,6 +21,7 @@ mod grammar_pda;
 #[cfg(feature = "llama-cpp")]
 pub mod llama_backend;
 pub mod lora;
+pub mod path_safety;
 pub mod speculation;
 pub mod tokenizer;
 pub mod turboquant;
@@ -41,12 +42,20 @@ pub use grammar::{GrammarConstrainedDrafter, JsonGrammarMasker, PrefixValidity, 
 #[cfg(feature = "llama-cpp")]
 pub use llama_backend::LlamaCppBackend;
 pub use lora::{LoraAdapterRegistry, LoraLinearDelta, LoraTarget};
+pub use path_safety::{
+    is_sha256_hex, is_valid_safetensors_filename, load_sha256sums_from_dir,
+    parse_sha256sums_manifest, sha256_bytes_hex, sha256_file_hex,
+    validate_contained_file_with_security, validate_contained_regular_file,
+    validate_relative_filename, validate_single_model_file, verify_file_checksum_against_manifest,
+    ModelLoadSecurity, SHA256SUMS_FILENAMES,
+};
 pub use protocol::{DraftGenerator, InferenceEngine, QueryAnswerer};
 pub use speculation::{
     verify_disco_candidates, ProgressiveSpeculationPolicy, SpeculationContext, SpeculationPolicy,
 };
 pub use tokenizer::{
-    load_tokenizer, ByteFallbackTokenizer, ChatPromptFormat, HfJsonTokenizer, SwarmTokenizer,
+    load_tokenizer, load_tokenizer_with_security, ByteFallbackTokenizer, ChatPromptFormat,
+    HfJsonTokenizer, SwarmTokenizer,
 };
 
 use thiserror::Error;

@@ -16,6 +16,9 @@ const TRACKED_ENV_VARS: &[&str] = &[
     "HARMONY_HTTP_TLS_KEY",
     "HARMONY_AIR_GAPPED",
     "HARMONY_LOCAL_MIRROR",
+    "HARMONY_HF_REVISION",
+    "HARMONY_ALLOW_MODEL_SYMLINKS",
+    "HARMONY_REQUIRE_MODEL_CHECKSUMS",
     "AI_SWARM_API_KEY",
     "AI_SWARM_CLUSTER_SECRET",
 ];
@@ -1078,4 +1081,47 @@ fn air_gapped_flag_and_env_disable_lan_and_remote_providers() {
     assert!(env_air.air_gapped);
     assert!(!env_air.lan_discovery);
     assert!(env_air.trusted_providers.is_empty());
+}
+
+#[test]
+fn model_security_and_hf_revision_flags_parse_from_cli_and_env() {
+    let _env = EnvGuard::acquire();
+    let defaults: Config = parse(&[]).unwrap().into();
+    assert_eq!(defaults.hf_revision, None);
+    assert!(!defaults.allow_model_symlinks);
+    assert!(!defaults.require_model_checksums);
+
+    assert!(
+        parse(&["--hf-revision", "abc123"]).is_err(),
+        "--hf-revision without --hf-model must be rejected"
+    );
+
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let cli_cfg: Config = parse(&[
+        "--hf-model",
+        "Qwen/Qwen2.5-1.5B-Instruct",
+        "--hf-revision",
+        sha,
+        "--allow-model-symlinks",
+        "--require-model-checksums",
+        "serve",
+    ])
+    .unwrap()
+    .into();
+    assert_eq!(cli_cfg.hf_revision.as_deref(), Some(sha));
+    assert!(cli_cfg.allow_model_symlinks);
+    assert!(cli_cfg.require_model_checksums);
+
+    std::env::set_var("HARMONY_HF_REVISION", sha);
+    std::env::set_var("HARMONY_ALLOW_MODEL_SYMLINKS", "1");
+    std::env::set_var("HARMONY_REQUIRE_MODEL_CHECKSUMS", "true");
+    let env_cfg: Config = parse(&["--hf-model", "Qwen/Qwen2.5-1.5B-Instruct", "contribute"])
+        .unwrap()
+        .into();
+    std::env::remove_var("HARMONY_HF_REVISION");
+    std::env::remove_var("HARMONY_ALLOW_MODEL_SYMLINKS");
+    std::env::remove_var("HARMONY_REQUIRE_MODEL_CHECKSUMS");
+    assert_eq!(env_cfg.hf_revision.as_deref(), Some(sha));
+    assert!(env_cfg.allow_model_symlinks);
+    assert!(env_cfg.require_model_checksums);
 }

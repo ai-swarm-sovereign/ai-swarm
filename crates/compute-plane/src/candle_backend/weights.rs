@@ -4,12 +4,16 @@
 
 use super::config::CandleConfig;
 use super::{lock, CResult, CandleError};
+use crate::path_safety::{
+    is_valid_safetensors_filename, load_sha256sums_from_dir, validate_contained_file_with_security,
+    validate_single_model_file, verify_file_checksum_against_manifest, ModelLoadSecurity,
+};
 use candle_core::quantized::{gguf_file, QMatMul};
 use candle_core::{DType, Device, Tensor};
 use memmap2::Mmap;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -228,18 +232,103 @@ pub struct SafetensorsWeights {
 
 impl SafetensorsWeights {
     pub fn open(path: &Path) -> CResult<Self> {
+        Self::open_with_security(path, &ModelLoadSecurity::default())
+    }
+
+    pub fn open_with_security(path: &Path, security: &ModelLoadSecurity) -> CResult<Self> {
         let mut shards: Vec<PathBuf> = if path.is_dir() {
-            let index = path.join("model.safetensors.index.json");
-            if index.is_file() {
-                Self::shards_from_index(path, &index)?
-            } else {
-                std::fs::read_dir(path)?
-                    .filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
-                    .collect()
+            let manifest = load_sha256sums_from_dir(path, security)?;
+            if security.require_checksums && manifest.is_none() {
+                return Err(CandleError::Weights(format!(
+                    "missing SHA256SUMS manifest in {} (--require-model-checksums is active)",
+                    path.display()
+                )));
+            }
+            let index_candidate = path.join("model.safetensors.index.json");
+            match std::fs::symlink_metadata(&index_candidate) {
+                Ok(_) => {
+                    let verified_index = validate_contained_file_with_security(
+                        path,
+                        "model.safetensors.index.json",
+                        security,
+                    )?;
+                    verify_file_checksum_against_manifest(
+                        "model.safetensors.index.json",
+                        &verified_index,
+                        manifest.as_ref(),
+                        security.require_checksums,
+                        true,
+                    )?;
+                    Self::shards_from_index_with_security(
+                        path,
+                        &verified_index,
+                        security,
+                        manifest.as_ref(),
+                    )?
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    let mut dir_shards = Vec::new();
+                    for entry in std::fs::read_dir(path)? {
+                        let entry = entry?;
+                        let file_name = entry.file_name();
+                        let Some(name_str) = file_name.to_str() else {
+                            continue;
+                        };
+                        if !name_str.ends_with(".safetensors") {
+                            continue;
+                        }
+                        if !is_valid_safetensors_filename(name_str) {
+                            return Err(CandleError::Weights(format!(
+                                "{}: unsafe safetensors filename '{name_str}'",
+                                path.display()
+                            )));
+                        }
+                        let verified_shard =
+                            validate_contained_file_with_security(path, name_str, security)?;
+                        verify_file_checksum_against_manifest(
+                            name_str,
+                            &verified_shard,
+                            manifest.as_ref(),
+                            security.require_checksums,
+                            true,
+                        )?;
+                        dir_shards.push(verified_shard);
+                    }
+                    dir_shards
+                }
+                Err(err) => {
+                    return Err(CandleError::Weights(format!(
+                        "inspecting {}: {err}",
+                        index_candidate.display()
+                    )));
+                }
             }
         } else {
-            vec![path.to_path_buf()]
+            let verified_file = validate_single_model_file(path, security)?;
+            if let Some(parent) = path.parent() {
+                let manifest = load_sha256sums_from_dir(parent, security)?;
+                if security.require_checksums && manifest.is_none() {
+                    return Err(CandleError::Weights(format!(
+                        "missing SHA256SUMS manifest in {} (--require-model-checksums is active)",
+                        parent.display()
+                    )));
+                }
+                if let Some(name_str) = path.file_name().and_then(|n| n.to_str()) {
+                    verify_file_checksum_against_manifest(
+                        name_str,
+                        &verified_file,
+                        manifest.as_ref(),
+                        security.require_checksums,
+                        true,
+                    )?;
+                }
+            } else if security.require_checksums {
+                return Err(CandleError::Weights(format!(
+                    "cannot verify SHA256SUMS for {} without parent directory",
+                    path.display()
+                )));
+            }
+            vec![verified_file]
         };
         shards.sort();
         if shards.is_empty() {
@@ -259,7 +348,12 @@ impl SafetensorsWeights {
         })
     }
 
-    fn shards_from_index(dir: &Path, index_path: &Path) -> CResult<Vec<PathBuf>> {
+    fn shards_from_index_with_security(
+        dir: &Path,
+        index_path: &Path,
+        security: &ModelLoadSecurity,
+        manifest: Option<&HashMap<String, String>>,
+    ) -> CResult<Vec<PathBuf>> {
         let text = std::fs::read_to_string(index_path)?;
         let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
             CandleError::Weights(format!("{}: invalid index json: {e}", index_path.display()))
@@ -271,18 +365,48 @@ impl SafetensorsWeights {
             ))
         })?;
 
-        let mut names: Vec<String> = weight_map
-            .values()
-            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-            .collect();
+        let mut names: Vec<String> = Vec::with_capacity(weight_map.len());
+        for (tensor, val) in weight_map {
+            let shard_name = val.as_str().ok_or_else(|| {
+                CandleError::Weights(format!(
+                    "{}: weight_map entry for '{tensor}' is not a string",
+                    index_path.display()
+                ))
+            })?;
+            if !is_valid_safetensors_filename(shard_name) {
+                return Err(CandleError::Weights(format!(
+                    "{}: unsafe shard filename '{shard_name}' for tensor '{tensor}'",
+                    index_path.display()
+                )));
+            }
+            names.push(shard_name.to_string());
+        }
         names.sort();
         names.dedup();
 
         let mut shards = Vec::new();
         for name in names {
-            let shard = dir.join(&name);
-            if shard.is_file() {
-                shards.push(shard);
+            let candidate = dir.join(&name);
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(_) => {
+                    let verified_shard =
+                        validate_contained_file_with_security(dir, &name, security)?;
+                    verify_file_checksum_against_manifest(
+                        &name,
+                        &verified_shard,
+                        manifest,
+                        security.require_checksums,
+                        true,
+                    )?;
+                    shards.push(verified_shard);
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(CandleError::Weights(format!(
+                        "inspecting shard {}: {err}",
+                        candidate.display()
+                    )));
+                }
             }
         }
         Ok(shards)
@@ -417,12 +541,43 @@ pub struct GgufWeights {
 
 impl GgufWeights {
     pub fn open(path: &Path) -> CResult<(Self, CandleConfig)> {
-        let mut file = File::open(path)?;
+        Self::open_with_security(path, &ModelLoadSecurity::default())
+    }
+
+    pub fn open_with_security(
+        path: &Path,
+        security: &ModelLoadSecurity,
+    ) -> CResult<(Self, CandleConfig)> {
+        let verified_path = validate_single_model_file(path, security)?;
+        if let Some(parent) = path.parent() {
+            let manifest = load_sha256sums_from_dir(parent, security)?;
+            if security.require_checksums && manifest.is_none() {
+                return Err(CandleError::Weights(format!(
+                    "missing SHA256SUMS manifest in {} (--require-model-checksums is active)",
+                    parent.display()
+                )));
+            }
+            if let Some(name_str) = path.file_name().and_then(|n| n.to_str()) {
+                verify_file_checksum_against_manifest(
+                    name_str,
+                    &verified_path,
+                    manifest.as_ref(),
+                    security.require_checksums,
+                    true,
+                )?;
+            }
+        } else if security.require_checksums {
+            return Err(CandleError::Weights(format!(
+                "cannot verify SHA256SUMS for {} without parent directory",
+                path.display()
+            )));
+        }
+        let mut file = File::open(&verified_path)?;
         let content = gguf_file::Content::read(&mut file)?;
         let cfg = CandleConfig::from_gguf(&content)?;
         Ok((
             Self {
-                path: path.to_path_buf(),
+                path: verified_path,
                 content,
             },
             cfg,

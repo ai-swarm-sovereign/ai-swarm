@@ -179,14 +179,19 @@ impl Orchestrator {
         if let Some(layers) = assigned {
             let early_exit_enabled = self.config.early_exit_threshold < 1.0;
             if let Some(repo_id) = &self.config.hf_model {
-                let cache_dir = hf_fetch::fetch_slice_artifacts_with_p2p_and_air_gapped(
+                let cache_dir = hf_fetch::fetch_slice_artifacts_with_options(
                     repo_id,
                     self.config.hf_cache_dir.as_deref(),
                     layers,
                     self.total_layers,
                     early_exit_enabled,
                     self.config.p2p_weights.then_some(self.net.as_ref()),
-                    self.config.air_gapped,
+                    hf_fetch::HfFetchOptions {
+                        revision: self.config.hf_revision.as_deref(),
+                        allow_symlinks: self.config.allow_model_symlinks,
+                        require_checksums: self.config.require_model_checksums,
+                        air_gapped: self.config.air_gapped,
+                    },
                 )
                 .await
                 .with_context(|| {
@@ -197,12 +202,26 @@ impl Orchestrator {
                 })?;
                 let path = cache_dir.clone();
                 let preference = candle_device_preference(&self.pledge);
+                let has_sha256sums = compute_plane::SHA256SUMS_FILENAMES
+                    .iter()
+                    .any(|name| path.join(name).is_file());
+                let security = compute_plane::ModelLoadSecurity {
+                    allow_symlinks: self.config.allow_model_symlinks,
+                    containment_root: Some(
+                        self.config
+                            .hf_cache_dir
+                            .clone()
+                            .unwrap_or_else(|| path.clone()),
+                    ),
+                    require_checksums: self.config.require_model_checksums
+                        && (self.config.air_gapped || has_sha256sums),
+                };
                 let kv_quant = self.config.kv_quant;
                 let lora_cache_mb = self.config.lora_cache_mb;
                 let cpu_auto_tq = self.pledge.vram_mb == 0;
                 let tok_ref = self.tokenizer.clone();
                 let candle = tokio::task::spawn_blocking(move || {
-                    CandleSliceBackend::from_file_with_device_preference(&path, preference).map(
+                    CandleSliceBackend::from_file_with_security(&path, preference, &security).map(
                         |b| {
                             b.with_kv_quant_mode(kv_quant)
                                 .with_ram_constrained_auto(cpu_auto_tq)
@@ -235,19 +254,22 @@ impl Orchestrator {
                         .await?;
                         let path = model_path.clone();
                         let preference = candle_device_preference(&self.pledge);
+                        let security = super::builders::model_load_security(&self.config);
                         let kv_quant = self.config.kv_quant;
                         let lora_cache_mb = self.config.lora_cache_mb;
                         let cpu_auto_tq = self.pledge.vram_mb == 0;
                         let tok_ref = self.tokenizer.clone();
                         let candle = tokio::task::spawn_blocking(move || {
-                            CandleSliceBackend::from_file_with_device_preference(&path, preference)
-                                .map(|b| {
-                                    b.with_kv_quant_mode(kv_quant)
-                                        .with_ram_constrained_auto(cpu_auto_tq)
-                                        .with_lora_cache_mb(lora_cache_mb)
-                                        .with_early_exit_enabled(early_exit_enabled)
-                                        .with_tokenizer(tok_ref.as_ref())
-                                })
+                            CandleSliceBackend::from_file_with_security(
+                                &path, preference, &security,
+                            )
+                            .map(|b| {
+                                b.with_kv_quant_mode(kv_quant)
+                                    .with_ram_constrained_auto(cpu_auto_tq)
+                                    .with_lora_cache_mb(lora_cache_mb)
+                                    .with_early_exit_enabled(early_exit_enabled)
+                                    .with_tokenizer(tok_ref.as_ref())
+                            })
                         })
                         .await
                         .context("candle p2p backend init task panicked")?

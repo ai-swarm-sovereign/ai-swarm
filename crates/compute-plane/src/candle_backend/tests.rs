@@ -903,3 +903,135 @@ async fn import_kv_snapshot_rejects_malformed_turboquant_batch_without_panic() {
         assert_eq!(dst.cached_tokens(S), 0);
     }
 }
+
+#[test]
+fn weight_map_traversal_and_external_symlinks_are_rejected_before_mmap() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("harmony-st-sec-{}-{nanos}", std::process::id()));
+    let model_dir = root.join("model");
+    let outside_dir = root.join("outside");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&model_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let cfg = tiny();
+    let config_json = format!(
+        "{{\"model_type\":\"llama\",\"vocab_size\":{},\"hidden_size\":{},\"intermediate_size\":{},\"num_hidden_layers\":{},\"num_attention_heads\":{},\"num_key_value_heads\":{},\"rms_norm_eps\":{},\"rope_theta\":{},\"max_position_embeddings\":{}}}",
+        cfg.vocab_size,
+        cfg.hidden_size,
+        cfg.intermediate_size,
+        cfg.n_layers,
+        cfg.n_heads,
+        cfg.n_kv_heads,
+        cfg.rms_eps,
+        cfg.rope_theta,
+        cfg.max_positions
+    );
+    std::fs::write(model_dir.join("config.json"), &config_json).unwrap();
+
+    let mut shard_tensors = std::collections::HashMap::new();
+    shard_tensors.insert(
+        "model.embed_tokens.weight".to_string(),
+        candle_core::Tensor::zeros(
+            (cfg.vocab_size, cfg.hidden_size),
+            candle_core::DType::F32,
+            &Device::Cpu,
+        )
+        .unwrap(),
+    );
+    let outside_shard = outside_dir.join("escape.safetensors");
+    candle_core::safetensors::save(&shard_tensors, &outside_shard).unwrap();
+
+    // 1. Traversal entry in model.safetensors.index.json weight_map must fail.
+    let traversal_index = serde_json::json!({
+        "weight_map": {
+            "model.embed_tokens.weight": "../outside/escape.safetensors"
+        }
+    });
+    std::fs::write(
+        model_dir.join("model.safetensors.index.json"),
+        serde_json::to_vec_pretty(&traversal_index).unwrap(),
+    )
+    .unwrap();
+    let err = SafetensorsWeights::open(&model_dir)
+        .err()
+        .expect("traversal weight_map entry must be rejected");
+    assert!(err.to_string().contains("unsafe shard filename"), "{err}");
+    assert!(CandleSliceBackend::from_file(&model_dir).is_err());
+
+    // 2. External symlink shard inside model_dir must be rejected (even with allow_symlinks = true).
+    let valid_index = serde_json::json!({
+        "weight_map": {
+            "model.embed_tokens.weight": "model-00001-of-00001.safetensors"
+        }
+    });
+    std::fs::write(
+        model_dir.join("model.safetensors.index.json"),
+        serde_json::to_vec_pretty(&valid_index).unwrap(),
+    )
+    .unwrap();
+    let linked_shard = model_dir.join("model-00001-of-00001.safetensors");
+    #[cfg(unix)]
+    let symlink_ok = std::os::unix::fs::symlink(&outside_shard, &linked_shard).is_ok();
+    #[cfg(windows)]
+    let symlink_ok = std::os::windows::fs::symlink_file(&outside_shard, &linked_shard).is_ok();
+    if symlink_ok {
+        assert!(SafetensorsWeights::open(&model_dir).is_err());
+        let allow_sec = crate::path_safety::ModelLoadSecurity::default()
+            .with_allow_symlinks(true)
+            .with_containment_root(&model_dir);
+        let err = SafetensorsWeights::open_with_security(&model_dir, &allow_sec)
+            .err()
+            .expect("external symlink must be rejected even with allow_symlinks=true");
+        assert!(err.to_string().contains("outside allowed root"), "{err}");
+        let _ = std::fs::remove_file(&linked_shard);
+    }
+
+    // 3. Real regular shard succeeds, and SHA256SUMS verification catches tampering.
+    let local_shard = model_dir.join("model-00001-of-00001.safetensors");
+    candle_core::safetensors::save(&shard_tensors, &local_shard).unwrap();
+    assert!(CandleSliceBackend::from_file(&model_dir).is_ok());
+
+    let c_sha = crate::path_safety::sha256_file_hex(&model_dir.join("config.json")).unwrap();
+    let i_sha =
+        crate::path_safety::sha256_file_hex(&model_dir.join("model.safetensors.index.json"))
+            .unwrap();
+    let s_sha = crate::path_safety::sha256_file_hex(&local_shard).unwrap();
+    std::fs::write(
+        model_dir.join("SHA256SUMS"),
+        format!(
+            "{c_sha}  config.json\n{i_sha}  model.safetensors.index.json\n{s_sha}  model-00001-of-00001.safetensors\n"
+        ),
+    )
+    .unwrap();
+    let strict_sec = crate::path_safety::ModelLoadSecurity::default().with_require_checksums(true);
+    assert!(CandleSliceBackend::from_file_with_security(
+        &model_dir,
+        CandleDevicePreference::Cpu,
+        &strict_sec
+    )
+    .is_ok());
+
+    // Tamper SHA256SUMS for shard -> must fail.
+    std::fs::write(
+        model_dir.join("SHA256SUMS"),
+        format!(
+            "{c_sha}  config.json\n{i_sha}  model.safetensors.index.json\n{}  model-00001-of-00001.safetensors\n",
+            "f".repeat(64)
+        ),
+    )
+    .unwrap();
+    let err = CandleSliceBackend::from_file_with_security(
+        &model_dir,
+        CandleDevicePreference::Cpu,
+        &strict_sec,
+    )
+    .err()
+    .expect("SHA256 mismatch must fail");
+    assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

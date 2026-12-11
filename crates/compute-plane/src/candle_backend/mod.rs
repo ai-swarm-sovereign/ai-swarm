@@ -210,26 +210,62 @@ impl CandleSliceBackend {
     /// only; weights load in [`InferenceEngine::load_layer_slice`]. Blocking:
     /// call from `spawn_blocking`.
     pub fn from_file(path: &Path) -> CResult<Self> {
-        Self::from_file_with_device_preference(path, CandleDevicePreference::default())
+        Self::from_file_with_security(
+            path,
+            CandleDevicePreference::default(),
+            &crate::path_safety::ModelLoadSecurity::default(),
+        )
     }
 
     pub fn from_file_with_device_preference(
         path: &Path,
         device_preference: CandleDevicePreference,
     ) -> CResult<Self> {
+        Self::from_file_with_security(
+            path,
+            device_preference,
+            &crate::path_safety::ModelLoadSecurity::default(),
+        )
+    }
+
+    /// Open a `.gguf`, `.safetensors` file, or sharded directory while enforcing [`ModelLoadSecurity`].
+    pub fn from_file_with_security(
+        path: &Path,
+        device_preference: CandleDevicePreference,
+        security: &crate::path_safety::ModelLoadSecurity,
+    ) -> CResult<Self> {
         if path.extension().is_some_and(|x| x == "gguf") {
-            let (source, cfg) = GgufWeights::open(path)?;
+            let (source, cfg) = GgufWeights::open_with_security(path, security)?;
             return Ok(
                 Self::with_device_preference(cfg, Arc::new(source), device_preference)?
                     .with_ram_constrained_auto(true),
             );
         }
-        let config_path = if path.is_dir() {
-            path.join("config.json")
+        let config_dir = if path.is_dir() {
+            path.to_path_buf()
         } else {
             path.parent()
-                .map_or_else(|| PathBuf::from("config.json"), |p| p.join("config.json"))
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
         };
+        let config_path = crate::path_safety::validate_contained_file_with_security(
+            &config_dir,
+            "config.json",
+            security,
+        )
+        .map_err(|e| {
+            CandleError::Config(format!(
+                "validating {} (needed next to safetensors weights): {e}",
+                config_dir.join("config.json").display()
+            ))
+        })?;
+        let manifest = crate::path_safety::load_sha256sums_from_dir(&config_dir, security)?;
+        crate::path_safety::verify_file_checksum_against_manifest(
+            "config.json",
+            &config_path,
+            manifest.as_ref(),
+            security.require_checksums,
+            false,
+        )?;
         let text = std::fs::read_to_string(&config_path).map_err(|e| {
             CandleError::Config(format!(
                 "reading {} (needed next to safetensors weights): {e}",
@@ -237,7 +273,7 @@ impl CandleSliceBackend {
             ))
         })?;
         let cfg = CandleConfig::from_hf_json(&text)?;
-        let source = SafetensorsWeights::open(path)?;
+        let source = SafetensorsWeights::open_with_security(path, security)?;
         Ok(
             Self::with_device_preference(cfg, Arc::new(source), device_preference)?
                 .with_ram_constrained_auto(true),

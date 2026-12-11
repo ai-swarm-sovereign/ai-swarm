@@ -216,3 +216,108 @@ fn test_parse_safetensors_slice_rejects_shape_and_offset_overflow() {
     );
     assert!(parse_safetensors_slice(&offset_overflow, slice, &device).is_err());
 }
+
+#[test]
+fn test_register_safetensors_file_enforces_path_containment_symlinks_and_sha256() {
+    let device = Device::Cpu;
+    let slice = LayerRange::new(0, 2).unwrap();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root =
+        std::env::temp_dir().join(format!("harmony-lora-sec-{}-{nanos}", std::process::id()));
+    let adapter_dir = root.join("adapters");
+    let outside_dir = root.join("outside");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&adapter_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let st = build_safetensors(&[
+        (
+            "model.layers.0.self_attn.q_proj.lora_A.weight",
+            &[2, 8],
+            &[0.1; 16],
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.lora_B.weight",
+            &[8, 2],
+            &[0.2; 16],
+        ),
+    ]);
+    let outside_file = outside_dir.join("escape.safetensors");
+    std::fs::write(&outside_file, &st).unwrap();
+    let local_file = adapter_dir.join("good.safetensors");
+    std::fs::write(&local_file, &st).unwrap();
+
+    let desc = make_descriptor("good", 2, 4.0, &st);
+    let mut reg = LoraAdapterRegistry::new(1024 * 1024);
+
+    // Reject path traversal
+    assert!(reg
+        .register_safetensors_file(
+            &adapter_dir,
+            "../outside/escape.safetensors",
+            desc.clone(),
+            slice,
+            &device,
+            &crate::path_safety::ModelLoadSecurity::default(),
+        )
+        .is_err());
+
+    // Reject external symlink even when allow_symlinks = true
+    let linked = adapter_dir.join("ext.safetensors");
+    #[cfg(unix)]
+    let linked_ok = std::os::unix::fs::symlink(&outside_file, &linked).is_ok();
+    #[cfg(windows)]
+    let linked_ok = std::os::windows::fs::symlink_file(&outside_file, &linked).is_ok();
+    if linked_ok {
+        assert!(reg
+            .register_safetensors_file(
+                &adapter_dir,
+                "ext.safetensors",
+                desc.clone(),
+                slice,
+                &device,
+                &crate::path_safety::ModelLoadSecurity::default().with_allow_symlinks(true),
+            )
+            .is_err());
+    }
+
+    // Verify SHA256SUMS enforcement
+    let good_sha = crate::path_safety::sha256_bytes_hex(&st);
+    std::fs::write(
+        adapter_dir.join("SHA256SUMS"),
+        format!("{good_sha}  good.safetensors\n"),
+    )
+    .unwrap();
+    let strict_sec = crate::path_safety::ModelLoadSecurity::default().with_require_checksums(true);
+    assert!(reg
+        .register_safetensors_file(
+            &adapter_dir,
+            "good.safetensors",
+            desc.clone(),
+            slice,
+            &device,
+            &strict_sec,
+        )
+        .is_ok());
+
+    std::fs::write(
+        adapter_dir.join("SHA256SUMS"),
+        format!("{}  good.safetensors\n", "0".repeat(64)),
+    )
+    .unwrap();
+    assert!(reg
+        .register_safetensors_file(
+            &adapter_dir,
+            "good.safetensors",
+            desc,
+            slice,
+            &device,
+            &strict_sec,
+        )
+        .is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

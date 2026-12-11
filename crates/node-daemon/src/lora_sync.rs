@@ -5,6 +5,10 @@
 use crate::handler::{protocol_error, NodeHandler};
 use anyhow::{bail, Context, Result};
 use bytes::Bytes;
+use compute_plane::{
+    is_valid_safetensors_filename, load_sha256sums_from_dir, validate_contained_file_with_security,
+    validate_relative_filename, verify_file_checksum_against_manifest, ModelLoadSecurity,
+};
 use control_plane::ControlPlaneNetwork;
 use protocol::{
     AdapterChunkRequest, AdapterChunkResponse, AdapterDescriptor, AdapterManifestRequest,
@@ -154,69 +158,173 @@ fn parse_adapter_config(config_path: &Path) -> (String, u16, f32, bool) {
     (base_model, rank, alpha, is_dora)
 }
 
+fn load_adapter_subdir(
+    dir_security: &ModelLoadSecurity,
+    path: &Path,
+    adapter_id: &str,
+) -> Result<Option<(AdapterDescriptor, Bytes)>> {
+    validate_relative_filename(adapter_id).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let canon_sub = std::fs::canonicalize(path)
+        .with_context(|| format!("canonicalizing {}", path.display()))?;
+    if let Some(root) = dir_security.containment_root.as_deref() {
+        let canon_root = std::fs::canonicalize(root)?;
+        if !canon_sub.starts_with(&canon_root) {
+            bail!(
+                "LoRA adapter directory {} escapes --lora-dir root {}",
+                path.display(),
+                canon_root.display()
+            );
+        }
+    }
+    if std::fs::symlink_metadata(path.join("adapter_model.safetensors")).is_err() {
+        return Ok(None);
+    }
+    let verified_weights =
+        validate_contained_file_with_security(path, "adapter_model.safetensors", dir_security)
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let sub_manifest =
+        load_sha256sums_from_dir(path, dir_security).map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    verify_file_checksum_against_manifest(
+        "adapter_model.safetensors",
+        &verified_weights,
+        sub_manifest.as_ref(),
+        dir_security.require_checksums,
+        true,
+    )
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let raw = std::fs::read(&verified_weights)
+        .with_context(|| format!("reading {}", verified_weights.display()))?;
+    let (base_model, rank, alpha, is_dora) =
+        if std::fs::symlink_metadata(path.join("adapter_config.json")).is_ok() {
+            let verified_cfg =
+                validate_contained_file_with_security(path, "adapter_config.json", dir_security)
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            parse_adapter_config(&verified_cfg)
+        } else {
+            ("swarm-auto".to_string(), 8, 16.0, false)
+        };
+    Ok(Some((
+        AdapterDescriptor {
+            adapter_id: adapter_id.to_string(),
+            base_model,
+            rank,
+            alpha,
+            is_dora,
+            blake3_hex: blake3::hash(&raw).to_hex().to_string(),
+            byte_len: raw.len() as u64,
+        },
+        Bytes::from(raw),
+    )))
+}
+
+fn load_adapter_flat_file(
+    dir: &Path,
+    dir_security: &ModelLoadSecurity,
+    dir_manifest: Option<&HashMap<String, String>>,
+    path: &Path,
+) -> Result<Option<(AdapterDescriptor, Bytes)>> {
+    let (Some(file_name), Some(adapter_id)) = (
+        path.file_name().and_then(|n| n.to_str()),
+        path.file_stem().and_then(|n| n.to_str()),
+    ) else {
+        return Ok(None);
+    };
+    if !is_valid_safetensors_filename(file_name) {
+        bail!("unsafe LoRA adapter filename '{file_name}'");
+    }
+    let verified = validate_contained_file_with_security(dir, file_name, dir_security)
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    verify_file_checksum_against_manifest(
+        file_name,
+        &verified,
+        dir_manifest,
+        dir_security.require_checksums,
+        true,
+    )
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let raw =
+        std::fs::read(&verified).with_context(|| format!("reading {}", verified.display()))?;
+    let json_name = format!("{adapter_id}.json");
+    let (base_model, rank, alpha, is_dora) =
+        if std::fs::symlink_metadata(dir.join(&json_name)).is_ok() {
+            let verified_cfg = validate_contained_file_with_security(dir, &json_name, dir_security)
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            parse_adapter_config(&verified_cfg)
+        } else {
+            ("swarm-auto".to_string(), 8, 16.0, false)
+        };
+    Ok(Some((
+        AdapterDescriptor {
+            adapter_id: adapter_id.to_string(),
+            base_model,
+            rank,
+            alpha,
+            is_dora,
+            blake3_hex: blake3::hash(&raw).to_hex().to_string(),
+            byte_len: raw.len() as u64,
+        },
+        Bytes::from(raw),
+    )))
+}
+
 /// Scan `dir` for LoRA / DoRA Safetensors adapters (either `<dir>/<name>/adapter_model.safetensors`
 /// or `<dir>/<name>.safetensors`) and compute BLAKE3 digests.
 pub fn load_adapters_from_dir(dir: &Path) -> Result<Vec<(AdapterDescriptor, Bytes)>> {
+    load_adapters_from_dir_with_security(dir, &ModelLoadSecurity::default())
+}
+
+/// Scan `dir` for LoRA / DoRA Safetensors adapters while enforcing [`ModelLoadSecurity`].
+pub fn load_adapters_from_dir_with_security(
+    dir: &Path,
+    security: &ModelLoadSecurity,
+) -> Result<Vec<(AdapterDescriptor, Bytes)>> {
     if !dir.exists() {
         bail!("--lora-dir {} does not exist", dir.display());
     }
+    if std::fs::symlink_metadata(dir)?.file_type().is_symlink() && !security.allow_symlinks {
+        bail!(
+            "refusing symlinked --lora-dir {} (pass --allow-model-symlinks to permit contained symlinks)",
+            dir.display()
+        );
+    }
+    let canon_dir = std::fs::canonicalize(dir)
+        .with_context(|| format!("canonicalizing --lora-dir {}", dir.display()))?;
+    let dir_security = ModelLoadSecurity {
+        allow_symlinks: security.allow_symlinks,
+        containment_root: Some(security.containment_root.clone().unwrap_or(canon_dir)),
+        require_checksums: security.require_checksums,
+    };
+    let dir_manifest =
+        load_sha256sums_from_dir(dir, &dir_security).map_err(|e| anyhow::anyhow!(e.to_string()))?;
     let mut loaded = Vec::new();
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .with_context(|| format!("reading --lora-dir {}", dir.display()))?
         .filter_map(std::result::Result::ok)
         .collect();
     entries.sort_by_key(|e| e.file_name());
-
     for entry in entries {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
+        if ft.is_symlink() && !dir_security.allow_symlinks {
+            bail!(
+                "refusing symlinked LoRA entry {} (pass --allow-model-symlinks to permit contained symlinks)",
+                path.display()
+            );
+        }
         if path.is_dir() {
-            let Some(adapter_id) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let weights_path = path.join("adapter_model.safetensors");
-            if !weights_path.is_file() {
-                continue;
+            if let Some(id) = path.file_name().and_then(|n| n.to_str()) {
+                if let Some(item) = load_adapter_subdir(&dir_security, &path, id)? {
+                    loaded.push(item);
+                }
             }
-            let raw = std::fs::read(&weights_path)
-                .with_context(|| format!("reading {}", weights_path.display()))?;
-            let (base_model, rank, alpha, is_dora) =
-                parse_adapter_config(&path.join("adapter_config.json"));
-            let blake3_hex = blake3::hash(&raw).to_hex().to_string();
-            let byte_len = raw.len() as u64;
-            loaded.push((
-                AdapterDescriptor {
-                    adapter_id: adapter_id.to_string(),
-                    base_model,
-                    rank,
-                    alpha,
-                    is_dora,
-                    blake3_hex,
-                    byte_len,
-                },
-                Bytes::from(raw),
-            ));
         } else if path.extension().is_some_and(|ext| ext == "safetensors") {
-            let Some(adapter_id) = path.file_stem().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let raw =
-                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-            let cfg_candidate = path.with_extension("json");
-            let (base_model, rank, alpha, is_dora) = parse_adapter_config(&cfg_candidate);
-            let blake3_hex = blake3::hash(&raw).to_hex().to_string();
-            let byte_len = raw.len() as u64;
-            loaded.push((
-                AdapterDescriptor {
-                    adapter_id: adapter_id.to_string(),
-                    base_model,
-                    rank,
-                    alpha,
-                    is_dora,
-                    blake3_hex,
-                    byte_len,
-                },
-                Bytes::from(raw),
-            ));
+            if let Some(item) =
+                load_adapter_flat_file(dir, &dir_security, dir_manifest.as_ref(), &path)?
+            {
+                loaded.push(item);
+            }
         }
     }
     Ok(loaded)
@@ -443,3 +551,7 @@ pub(crate) async fn ensure_adapter_loaded(
         .register_lora_adapter_bytes(descriptor, &bytes)
         .map_err(|e| Box::new(protocol_error(e)))
 }
+
+#[cfg(test)]
+#[path = "lora_sync_tests.rs"]
+mod tests;

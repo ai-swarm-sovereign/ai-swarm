@@ -8,8 +8,9 @@ use crate::profiler::{self, HardwareProfile, ProbeOptions, ResourcePledge};
 use crate::rag::{self, KnowledgeState};
 use anyhow::{bail, Context, Result};
 use compute_plane::{
-    load_tokenizer, BridgeConfig, CandleDevicePreference, CandleDrafter, CandleSliceBackend,
-    LocalAiBridgeBackend, MockBackend, RuntimeKind, SwarmTokenizer,
+    load_tokenizer_with_security, BridgeConfig, CandleDevicePreference, CandleDrafter,
+    CandleSliceBackend, LocalAiBridgeBackend, MockBackend, ModelLoadSecurity, RuntimeKind,
+    SwarmTokenizer,
 };
 use knowledge_plane::{ChunkEnricher, ContextualChunkEnricher, EmbeddingProvider};
 use protocol::{DraftGenerator, InferenceEngine, QueryAnswerer};
@@ -137,6 +138,23 @@ pub(super) fn derive_cluster_secret_key(secret: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+pub(super) fn model_load_security(config: &Config) -> ModelLoadSecurity {
+    let containment_root = config.hf_cache_dir.clone().or_else(|| {
+        config.candle_model.as_deref().and_then(|p| {
+            if p.is_dir() {
+                Some(p.to_path_buf())
+            } else {
+                p.parent().map(std::path::Path::to_path_buf)
+            }
+        })
+    });
+    ModelLoadSecurity {
+        allow_symlinks: config.allow_model_symlinks,
+        containment_root,
+        require_checksums: config.require_model_checksums,
+    }
+}
+
 pub(super) async fn build_engine(
     config: &Config,
     pledge: &ResourcePledge,
@@ -145,13 +163,14 @@ pub(super) async fn build_engine(
     if let Some(path) = &config.candle_model {
         let file = path.clone();
         let preference = candle_device_preference(pledge);
+        let security = model_load_security(config);
         let kv_quant = config.kv_quant;
         let lora_cache_mb = config.lora_cache_mb;
         let cpu_auto_tq = pledge.vram_mb == 0;
         let tok_ref = tokenizer.clone();
         // Reading headers and parsing config is blocking file I/O.
         let open_res = tokio::task::spawn_blocking(move || {
-            CandleSliceBackend::from_file_with_device_preference(&file, preference).map(|b| {
+            CandleSliceBackend::from_file_with_security(&file, preference, &security).map(|b| {
                 b.with_kv_quant_mode(kv_quant)
                     .with_ram_constrained_auto(cpu_auto_tq)
                     .with_lora_cache_mb(lora_cache_mb)
@@ -215,10 +234,15 @@ pub(super) async fn build_engine(
     }
 
     if let Some(repo_id) = &config.hf_model {
-        let metadata = hf_fetch::prepare_model_metadata_with_air_gapped(
+        let metadata = hf_fetch::prepare_model_metadata_with_options(
             repo_id,
             config.hf_cache_dir.as_deref(),
-            config.air_gapped,
+            hf_fetch::HfFetchOptions {
+                revision: config.hf_revision.as_deref(),
+                allow_symlinks: config.allow_model_symlinks,
+                require_checksums: config.require_model_checksums,
+                air_gapped: config.air_gapped,
+            },
         )
         .await
         .with_context(|| format!("preparing Hugging Face model metadata for {repo_id}"))?;
@@ -346,10 +370,17 @@ pub(super) async fn build_drafter(
 ) -> Result<Arc<dyn DraftGenerator>> {
     if let (Some(path), true) = (&config.candle_draft_model, config.mode.drives_queries()) {
         let file = path.clone();
-        let drafter = tokio::task::spawn_blocking(move || CandleDrafter::from_file(&file))
-            .await
-            .context("draft model loading task panicked")?
-            .with_context(|| format!("loading the candle draft model {}", path.display()))?;
+        let draft_security = ModelLoadSecurity {
+            allow_symlinks: config.allow_model_symlinks,
+            containment_root: None,
+            require_checksums: config.require_model_checksums,
+        };
+        let drafter = tokio::task::spawn_blocking(move || {
+            CandleDrafter::from_file_with_security(&file, &draft_security)
+        })
+        .await
+        .context("draft model loading task panicked")?
+        .with_context(|| format!("loading the candle draft model {}", path.display()))?;
         if tokenizer.vocab_size() > drafter.vocab_size() {
             bail!(
                 "the draft model has {} vocabulary rows but the tokenizer has {} ids; \
@@ -398,6 +429,11 @@ impl Orchestrator {
         let explicit = config.tokenizer_path.clone();
         let candle_hint = config.candle_model.clone();
         let draft_hint = config.candle_draft_model.clone();
+        let tok_security = ModelLoadSecurity {
+            allow_symlinks: config.allow_model_symlinks,
+            containment_root: config.hf_cache_dir.clone(),
+            require_checksums: config.require_model_checksums,
+        };
         let (tokenizer, used_custom) = tokio::task::spawn_blocking(move || {
             let resolve_adjacent = |model_path: std::path::PathBuf| -> Option<std::path::PathBuf> {
                 let candidate = if model_path.is_dir() {
@@ -405,13 +441,15 @@ impl Orchestrator {
                 } else {
                     model_path.parent()?.join("tokenizer.json")
                 };
-                candidate.is_file().then_some(candidate)
+                std::fs::symlink_metadata(&candidate)
+                    .is_ok()
+                    .then_some(candidate)
             };
             let resolved = explicit
                 .or_else(|| candle_hint.and_then(resolve_adjacent))
                 .or_else(|| draft_hint.and_then(resolve_adjacent));
             let is_custom = resolved.is_some();
-            load_tokenizer(resolved.as_deref()).map(|t| (t, is_custom))
+            load_tokenizer_with_security(resolved.as_deref(), &tok_security).map(|t| (t, is_custom))
         })
         .await
         .context("tokenizer loading task panicked")?

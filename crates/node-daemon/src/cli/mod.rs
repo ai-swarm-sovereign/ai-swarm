@@ -369,13 +369,28 @@ pub struct CliArgs {
     )]
     pub auto_assign_layers: bool,
 
-    /// Hugging Face model repository id, e.g. `Qwen/Qwen2.5-1.5B-Instruct`.
+    /// Hugging Face model repository id, e.g. `Qwen/Qwen2.5-1.5B-Instruct`
+    /// (or `org/repo@<40-hex-sha>` to pin an immutable commit).
     #[arg(long, value_name = "REPO_ID", conflicts_with_all = ["candle_model", "model_path", "local_runtime_url"])]
     pub hf_model: Option<String>,
+
+    /// Optional Hugging Face git revision (40-hex commit SHA, tag, or branch; also `HARMONY_HF_REVISION`).
+    #[arg(long, value_name = "REV", requires = "hf_model")]
+    pub hf_revision: Option<String>,
 
     /// Cache directory for `--hf-model` downloads.
     #[arg(long, value_name = "PATH", requires = "hf_model")]
     pub hf_cache_dir: Option<PathBuf>,
+
+    /// Allow symlinked model, tokenizer, and LoRA files when their canonical target
+    /// stays inside the model or cache root (also `HARMONY_ALLOW_MODEL_SYMLINKS`).
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub allow_model_symlinks: bool,
+
+    /// Require SHA-256 verification via `SHA256SUMS` manifest or Hugging Face LFS
+    /// `X-Linked-Etag` headers for all loaded model artifacts (also `HARMONY_REQUIRE_MODEL_CHECKSUMS`).
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub require_model_checksums: bool,
 
     /// Layers in the model being served. Optional in client mode: inferred
     /// from registered peers when omitted.

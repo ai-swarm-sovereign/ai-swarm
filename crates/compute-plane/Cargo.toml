@@ -32,6 +32,7 @@ async-trait.workspace = true
 tracing.workspace = true
 memmap2.workspace = true
 rayon.workspace = true
+sha2.workspace = true
 bytes.workspace = true
 half.workspace = true
 bytemuck.workspace = true

@@ -519,3 +519,176 @@ async fn hf_redirect_policy_allows_only_https_hf_domains_and_blocks_ssrf() {
     trap_server.abort();
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn hf_revision_and_model_spec_pinning_works_and_rejects_conflicts() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    assert!(is_commit_sha_hex(sha));
+    assert!(!is_commit_sha_hex("main"));
+
+    assert_eq!(
+        parse_hf_model_spec(&format!("Qwen/Qwen2.5-1.5B-Instruct@{sha}"), None).unwrap(),
+        (
+            "Qwen/Qwen2.5-1.5B-Instruct".to_string(),
+            Some(sha.to_string())
+        )
+    );
+    assert_eq!(
+        parse_hf_model_spec("Qwen/Qwen2.5-1.5B-Instruct", Some(sha)).unwrap(),
+        (
+            "Qwen/Qwen2.5-1.5B-Instruct".to_string(),
+            Some(sha.to_string())
+        )
+    );
+    assert!(
+        parse_hf_model_spec(&format!("Qwen/Qwen2.5-1.5B-Instruct@{sha}"), Some("main")).is_err()
+    );
+    assert!(parse_hf_model_spec("Qwen/Qwen2.5-1.5B-Instruct@../evil", None).is_err());
+    assert!(parse_hf_model_spec("Qwen/Qwen2.5-1.5B-Instruct@foo/bar", None).is_err());
+}
+
+#[tokio::test]
+async fn hf_fetch_pins_revision_verifies_x_linked_etag_and_enforces_require_checksums() {
+    use axum::http::header::HeaderName;
+
+    let sha = "abcdef0123456789abcdef0123456789abcdef01";
+    let repo = "Qwen/Qwen2.5-Pinned";
+    let config_bytes = serde_json::json!({
+        "model_type": "qwen2",
+        "vocab_size": 32000,
+        "hidden_size": 512,
+        "intermediate_size": 1536,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 4,
+        "head_dim": 64,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "max_position_embeddings": 4096,
+        "attention_bias": true
+    })
+    .to_string()
+    .into_bytes();
+    let tok_bytes = b"{\"model\":{}}".to_vec();
+    let index_bytes = serde_json::json!({
+        "weight_map": {
+            "model.embed_tokens.weight": "model-00001-of-00001.safetensors",
+            "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00001.safetensors"
+        }
+    })
+    .to_string()
+    .into_bytes();
+    let shard_bytes = b"verified-shard-bytes".to_vec();
+    let shard_digest = compute_plane::sha256_bytes_hex(&shard_bytes);
+    let cfg_digest = compute_plane::sha256_bytes_hex(&config_bytes);
+    let tok_digest = compute_plane::sha256_bytes_hex(&tok_bytes);
+    let idx_digest = compute_plane::sha256_bytes_hex(&index_bytes);
+
+    let files: Arc<HashMap<String, (Vec<u8>, String)>> = Arc::new(HashMap::from([
+        (
+            format!("{repo}/resolve/{sha}/config.json"),
+            (config_bytes, cfg_digest),
+        ),
+        (
+            format!("{repo}/resolve/{sha}/tokenizer.json"),
+            (tok_bytes, tok_digest),
+        ),
+        (
+            format!("{repo}/resolve/{sha}/model.safetensors.index.json"),
+            (index_bytes, idx_digest),
+        ),
+        (
+            format!("{repo}/resolve/{sha}/model-00001-of-00001.safetensors"),
+            (shard_bytes, shard_digest),
+        ),
+    ]));
+
+    let corrupt_shard = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let app = {
+        let files = files.clone();
+        let corrupt = corrupt_shard.clone();
+        Router::new().route(
+            "/{*path}",
+            get(move |AxumPath(path): AxumPath<String>| {
+                let files = files.clone();
+                let corrupt = corrupt.clone();
+                async move {
+                    let Some((body, digest)) = files.get(&path) else {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            [(HeaderName::from_static("x-linked-etag"), String::new())],
+                            Vec::new(),
+                        );
+                    };
+                    let out_body = if path.ends_with(".safetensors")
+                        && corrupt.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        b"tampered-shard-bytes".to_vec()
+                    } else {
+                        body.clone()
+                    };
+                    (
+                        StatusCode::OK,
+                        [(
+                            HeaderName::from_static("x-linked-etag"),
+                            format!("\"{digest}\""),
+                        )],
+                        out_body,
+                    )
+                }
+            }),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cache_root = temp_dir("hf-sha256");
+    let base = format!("http://{addr}");
+    let opts = HfFetchOptions {
+        revision: Some(sha),
+        allow_symlinks: false,
+        require_checksums: true,
+        air_gapped: false,
+    };
+
+    let err = fetch_slice_artifacts_with_p2p_and_base_and_options(
+        repo,
+        Some(&cache_root),
+        LayerRange { start: 0, end: 2 },
+        4,
+        &base,
+        false,
+        None,
+        opts.clone(),
+    )
+    .await
+    .expect_err("SHA-256 mismatch against X-Linked-Etag must reject tampered download");
+    assert!(format!("{err:#}").contains("SHA-256 mismatch"), "{err:#}");
+    let rev_dir = model_cache_dir_for_revision(repo, Some(sha), Some(&cache_root)).unwrap();
+    assert!(!rev_dir.join("model-00001-of-00001.safetensors").exists());
+    assert!(!rev_dir
+        .join("model-00001-of-00001.safetensors.part")
+        .exists());
+
+    corrupt_shard.store(false, std::sync::atomic::Ordering::SeqCst);
+    let out = fetch_slice_artifacts_with_p2p_and_base_and_options(
+        &format!("{repo}@{sha}"),
+        Some(&cache_root),
+        LayerRange { start: 0, end: 2 },
+        4,
+        &base,
+        false,
+        None,
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, rev_dir);
+    assert!(out.join("model-00001-of-00001.safetensors").is_file());
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(cache_root);
+}

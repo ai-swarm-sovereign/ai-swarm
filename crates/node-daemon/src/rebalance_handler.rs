@@ -39,10 +39,17 @@ pub(crate) async fn ensure_candle_shards_p2p(
         return Ok(());
     }
     let index_path = model_dir.join("model.safetensors.index.json");
-    let shards = if tokio::fs::try_exists(&index_path).await.unwrap_or(false) {
-        let index_text = tokio::fs::read_to_string(&index_path)
+    let shards = if tokio::fs::symlink_metadata(&index_path).await.is_ok() {
+        let dir = model_dir.to_path_buf();
+        let verified_index = tokio::task::spawn_blocking(move || {
+            compute_plane::validate_contained_regular_file(&dir, "model.safetensors.index.json")
+        })
+        .await
+        .context("index containment check panicked")?
+        .map_err(|e| anyhow!(e.to_string()))?;
+        let index_text = tokio::fs::read_to_string(&verified_index)
             .await
-            .with_context(|| format!("reading {}", index_path.display()))?;
+            .with_context(|| format!("reading {}", verified_index.display()))?;
         needed_shards_for_range(&index_text, range, total_layers, early_exit_enabled)?
     } else {
         vec!["model.safetensors".to_string()]
@@ -73,11 +80,21 @@ pub(crate) async fn ensure_candle_shards_p2p(
     push_id("swarm-auto");
 
     for shard in shards {
-        if !control_plane::is_valid_shard_name(&shard) {
+        if !control_plane::is_valid_shard_name(&shard)
+            || !compute_plane::is_valid_safetensors_filename(&shard)
+        {
             bail!("invalid shard filename '{shard}'");
         }
         let target = model_dir.join(&shard);
-        if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+        if tokio::fs::symlink_metadata(&target).await.is_ok() {
+            let dir = model_dir.to_path_buf();
+            let name = shard.clone();
+            tokio::task::spawn_blocking(move || {
+                compute_plane::validate_contained_regular_file(&dir, &name)
+            })
+            .await
+            .context("shard containment check panicked")?
+            .map_err(|e| anyhow!(e.to_string()))?;
             continue;
         }
         let mut fetched = false;

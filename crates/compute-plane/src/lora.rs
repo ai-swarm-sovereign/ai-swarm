@@ -5,9 +5,14 @@
 //! bounding adapter memory via a byte-capped LRU cache.
 
 use crate::candle_backend::{CandleError, CandleErrorResult};
+use crate::path_safety::{
+    is_valid_safetensors_filename, load_sha256sums_from_dir, validate_contained_file_with_security,
+    verify_file_checksum_against_manifest, ModelLoadSecurity,
+};
 use candle_core::{DType, Device, Tensor};
 use protocol::{AdapterDescriptor, LayerRange};
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 
 const MAX_SAFETENSORS_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -361,6 +366,36 @@ impl LoraAdapterRegistry {
             },
         );
         Ok(())
+    }
+
+    /// Validate path containment, symlink policy, and optional `SHA256SUMS` for a
+    /// Safetensors LoRA/DoRA adapter file inside `base_dir`, then load and register it.
+    pub fn register_safetensors_file(
+        &mut self,
+        base_dir: &Path,
+        relative_name: &str,
+        descriptor: AdapterDescriptor,
+        slice_range: LayerRange,
+        device: &Device,
+        security: &ModelLoadSecurity,
+    ) -> CandleErrorResult<()> {
+        if !is_valid_safetensors_filename(relative_name) {
+            return Err(CandleError::Weights(format!(
+                "unsafe LoRA adapter filename '{relative_name}'"
+            )));
+        }
+        let verified_path =
+            validate_contained_file_with_security(base_dir, relative_name, security)?;
+        let manifest = load_sha256sums_from_dir(base_dir, security)?;
+        verify_file_checksum_against_manifest(
+            relative_name,
+            &verified_path,
+            manifest.as_ref(),
+            security.require_checksums,
+            true,
+        )?;
+        let bytes = std::fs::read(&verified_path)?;
+        self.register_safetensors_bytes(descriptor, &bytes, slice_range, device)
     }
 
     /// Touch `adapter_id` as most recently used without looking up a single delta.
