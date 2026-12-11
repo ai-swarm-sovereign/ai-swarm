@@ -16,6 +16,8 @@ use std::time::Duration;
 pub(super) struct ControlHandler {
     pub(super) registry: Arc<PeerRegistry>,
     pub(super) data: Arc<dyn RequestHandler>,
+    /// Whether cluster admission control is required for this network instance.
+    pub(super) admission_required: bool,
     /// Set once the network exists; gives access to the transport and local record.
     pub(super) net: OnceLock<Weak<ControlPlaneNetwork>>,
 }
@@ -41,9 +43,22 @@ impl ControlHandler {
         });
     }
 
-    fn reject_if_unadmitted(&self, from: &str) -> Option<Message> {
-        let net = self.network()?;
-        if net.has_admission_control() && !net.is_peer_admitted(from) {
+    pub(super) fn reject_if_unadmitted(&self, from: &str) -> Option<Message> {
+        let Some(net) = self.network() else {
+            if self.admission_required {
+                tracing::warn!(
+                    target: "control_plane::network",
+                    peer = %super::short(from),
+                    "rejected peer RPC — cluster admission state unavailable during startup or shutdown"
+                );
+                return Some(Message::error(
+                    RpcErrorCode::Rejected,
+                    "Join rejected: cluster admission state unavailable during startup or shutdown.",
+                ));
+            }
+            return None;
+        };
+        if (self.admission_required || net.has_admission_control()) && !net.is_peer_admitted(from) {
             tracing::warn!(
                 target: "control_plane::network",
                 peer = %super::short(from),
@@ -115,6 +130,16 @@ impl RequestHandler for ControlHandler {
                         );
                         return Message::error(RpcErrorCode::Rejected, reason);
                     }
+                } else if self.admission_required {
+                    tracing::warn!(
+                        target: "control_plane::network",
+                        peer = %super::short(from),
+                        "rejected peer registration — cluster admission state unavailable during startup or shutdown"
+                    );
+                    return Message::error(
+                        RpcErrorCode::Rejected,
+                        "Join rejected: cluster admission state unavailable during startup or shutdown.",
+                    );
                 }
                 match self.registry.register(from, reg) {
                     Ok(()) => {

@@ -245,6 +245,7 @@ impl ControlPlaneNetwork {
         let handler = Arc::new(ControlHandler {
             registry: registry.clone(),
             data: data_handler,
+            admission_required: cfg.admission.is_some(),
             net: OnceLock::new(),
         });
         let admitted_peers = Arc::new(Mutex::new(HashSet::new()));

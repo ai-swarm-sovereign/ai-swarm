@@ -1087,3 +1087,116 @@ async fn three_node_mesh_authenticates_mutually_and_rejects_unauthenticated_seed
     w2.shutdown().await;
     seed.shutdown().await;
 }
+
+#[tokio::test]
+async fn control_handler_reject_if_unadmitted_fails_closed_when_network_unset() {
+    use protocol::{ForwardRequest, PeerHeartbeat, PeerRegister, TensorPayload};
+
+    let registry = Arc::new(PeerRegistry::new(LayerPlan::default()));
+    let handler_required = ControlHandler {
+        registry: registry.clone(),
+        data: Arc::new(Unsupported),
+        admission_required: true,
+        net: OnceLock::new(),
+    };
+
+    let err_msg = handler_required
+        .reject_if_unadmitted("unadmitted-peer-id")
+        .expect("admission_required with unset network must fail closed");
+    match err_msg {
+        Message::Error(err) => assert_eq!(err.code, RpcErrorCode::Rejected),
+        other => panic!("expected Rejected error, got {:?}", other.message_type()),
+    }
+
+    // Verify full dispatch path also fails closed on ClaimLayers, Heartbeat, Forward, and PeerRegister.
+    let claim_resp = handler_required
+        .handle(
+            &"unadmitted-peer-id".to_string(),
+            Message::ClaimLayersRequest(ClaimLayersRequest {
+                pledged_ram_mb: 1024,
+                pledged_vram_mb: 0,
+                execution_mode: ExecutionMode::TensorSlice,
+                allow_rebalance_split: false,
+            }),
+        )
+        .await;
+    assert!(matches!(
+        claim_resp,
+        Message::Error(ref e) if e.code == RpcErrorCode::Rejected
+    ));
+
+    let hb_resp = handler_required
+        .handle(
+            &"unadmitted-peer-id".to_string(),
+            Message::PeerHeartbeat(PeerHeartbeat {
+                capability: capability("unadmitted-peer-id", LayerRange { start: 0, end: 8 }),
+                load: LoadMetrics::default(),
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 0,
+            }),
+        )
+        .await;
+    assert!(matches!(
+        hb_resp,
+        Message::Error(ref e) if e.code == RpcErrorCode::Rejected
+    ));
+
+    let fwd_resp = handler_required
+        .handle(
+            &"unadmitted-peer-id".to_string(),
+            Message::ForwardRequest(ForwardRequest {
+                session_id: SessionId(99),
+                sequence_offset: protocol::SequenceOffset(0),
+                layer_range: LayerRange { start: 0, end: 8 },
+                activations: TensorPayload::from_f32(vec![1, 1], &[0.0]),
+                remaining_hops: Vec::new(),
+                verify_draft_tokens: None,
+                discard_output: false,
+                repetition_penalty: 1.0,
+                penalty_tokens: Vec::new(),
+                draft_id: None,
+                draft_probs: Vec::new(),
+                adapter_id: None,
+                early_exit_threshold: 1.0,
+                grammar: None,
+                prompt_token_len: 0,
+                wire_dtype: None,
+            }),
+        )
+        .await;
+    assert!(matches!(
+        fwd_resp,
+        Message::Error(ref e) if e.code == RpcErrorCode::Rejected
+    ));
+
+    let reg_resp = handler_required
+        .handle(
+            &"unadmitted-peer-id".to_string(),
+            Message::PeerRegister(PeerRegister {
+                admission: None,
+                capability: capability("unadmitted-peer-id", LayerRange { start: 0, end: 8 }),
+                role: NodeRole::ComputeWorker,
+                load: LoadMetrics::default(),
+                knowledge: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 0,
+            }),
+        )
+        .await;
+    assert!(matches!(
+        reg_resp,
+        Message::Error(ref e) if e.code == RpcErrorCode::Rejected
+    ));
+    assert!(!registry.contains("unadmitted-peer-id"));
+
+    // When admission_required is false and network is unset, reject_if_unadmitted permits through.
+    let handler_optional = ControlHandler {
+        registry,
+        data: Arc::new(Unsupported),
+        admission_required: false,
+        net: OnceLock::new(),
+    };
+    assert!(handler_optional
+        .reject_if_unadmitted("unadmitted-peer-id")
+        .is_none());
+}
