@@ -7,14 +7,21 @@ use protocol::{
     Message, ShardChunkRequest, ShardChunkResponse, ShardManifestRequest, ShardManifestResponse,
 };
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, warn};
 
 /// Default chunk size for P2P `.safetensors` shard transfers (1 MiB).
 pub const P2P_SHARD_CHUNK_BYTES: u32 = 1024 * 1024;
-const MAX_SHARD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Minimum accepted P2P shard chunk size (64 KiB).
+pub const MIN_P2P_CHUNK_BYTES: u32 = 64 * 1024;
+/// Maximum accepted P2P shard chunk size (4 MiB).
+pub const MAX_P2P_CHUNK_BYTES: u32 = 4 * 1024 * 1024;
+/// Maximum number of chunks allowed in a single [`ShardManifestResponse`].
+pub const MAX_P2P_CHUNKS: usize = 65_536;
+/// Maximum supported P2P shard size (64 GiB).
+pub const MAX_SHARD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct IndexedShard {
@@ -243,12 +250,89 @@ impl LocalShardCatalog {
 }
 
 fn manifest_is_consistent(manifest: &ShardManifestResponse) -> bool {
-    if !manifest.available || manifest.total_bytes == 0 || manifest.chunk_size == 0 {
+    if !manifest.available
+        || manifest.total_bytes == 0
+        || manifest.total_bytes > MAX_SHARD_BYTES
+        || manifest.chunk_size < MIN_P2P_CHUNK_BYTES
+        || manifest.chunk_size > MAX_P2P_CHUNK_BYTES
+        || manifest.chunk_blake3_hashes.len() > MAX_P2P_CHUNKS
+    {
         return false;
     }
     let chunk = u64::from(manifest.chunk_size);
     let expected_chunks = manifest.total_bytes.div_ceil(chunk);
     expected_chunks == manifest.chunk_blake3_hashes.len() as u64
+}
+
+struct ShardPartWriter {
+    file: Option<std::fs::File>,
+    part_path: PathBuf,
+    root_hasher: blake3::Hasher,
+    written_bytes: u64,
+    committed: bool,
+}
+
+impl ShardPartWriter {
+    fn create(dest_path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let part_path = dest_path.with_extension("safetensors.part");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part_path)?;
+        Ok(Self {
+            file: Some(file),
+            part_path,
+            root_hasher: blake3::Hasher::new(),
+            written_bytes: 0,
+            committed: false,
+        })
+    }
+
+    fn append_chunk(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let file = self.file.as_mut().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "shard part file closed")
+        })?;
+        file.write_all(data)?;
+        self.root_hasher.update(data);
+        self.written_bytes = self.written_bytes.saturating_add(data.len() as u64);
+        Ok(())
+    }
+
+    fn finalize_to(
+        mut self,
+        dest_path: &Path,
+        expected_root: [u8; 32],
+        expected_total: u64,
+    ) -> std::io::Result<bool> {
+        if self.written_bytes != expected_total {
+            return Ok(false);
+        }
+        let actual_root = *self.root_hasher.finalize().as_bytes();
+        if actual_root != expected_root {
+            return Ok(false);
+        }
+        if let Some(file) = self.file.take() {
+            file.sync_all()?;
+            drop(file);
+        }
+        std::fs::rename(&self.part_path, dest_path)?;
+        self.committed = true;
+        Ok(true)
+    }
+}
+
+impl Drop for ShardPartWriter {
+    fn drop(&mut self) {
+        // Close the open handle before unlinking `.part` (required on Windows).
+        self.file.take();
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.part_path);
+        }
+    }
 }
 
 impl ControlPlaneNetwork {
@@ -335,88 +419,66 @@ impl ControlPlaneNetwork {
         groups: Vec<(ShardManifestResponse, Vec<String>)>,
     ) -> DiscoveryResult<bool> {
         for (manifest, mut providers) in groups {
+            if !manifest_is_consistent(&manifest) {
+                continue;
+            }
             let num_chunks = manifest.chunk_blake3_hashes.len();
-            let mut assembled =
-                Vec::with_capacity(usize::try_from(manifest.total_bytes).unwrap_or(0));
+            let dest_for_create = dest_path.to_path_buf();
+            let mut writer = Some(
+                tokio::task::spawn_blocking(move || ShardPartWriter::create(&dest_for_create))
+                    .await
+                    .map_err(|e| {
+                        DiscoveryError::Transport(format!("shard part create panicked: {e}"))
+                    })?
+                    .map_err(|e| {
+                        DiscoveryError::Transport(format!("creating shard part file: {e}"))
+                    })?,
+            );
             let mut all_chunks_ok = true;
 
             for (chunk_idx, &expected_hash) in manifest.chunk_blake3_hashes.iter().enumerate() {
-                let mut chunk_data: Option<Bytes> = None;
-                let mut failed_peers = Vec::new();
-                for peer in &providers {
-                    let req = Message::ShardChunkRequest(ShardChunkRequest {
-                        model_id: model_id.to_string(),
-                        shard_name: shard_name.to_string(),
-                        chunk_index: chunk_idx as u32,
-                    });
-                    match self.transport.request(peer, &req).await {
-                        Ok(Message::ShardChunkResponse(resp))
-                            if resp.model_id == model_id
-                                && resp.shard_name == shard_name
-                                && resp.chunk_index == chunk_idx as u32 =>
-                        {
-                            let data = resp.data;
-                            let verified = tokio::task::spawn_blocking(move || {
-                                let actual = *blake3::hash(&data).as_bytes();
-                                (actual == expected_hash).then_some(data)
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-                            if let Some(valid) = verified {
-                                chunk_data = Some(valid);
-                                break;
-                            }
-                            warn!(
-                                peer = %short(peer),
-                                shard = %shard_name,
-                                chunk = chunk_idx,
-                                "rejecting P2P shard chunk with mismatched BLAKE3 digest"
-                            );
-                            failed_peers.push(peer.clone());
-                        }
-                        Ok(_) | Err(_) => {
-                            failed_peers.push(peer.clone());
-                        }
-                    }
-                }
-                if !failed_peers.is_empty() {
-                    providers.retain(|p| !failed_peers.contains(p));
-                    providers.extend(failed_peers);
-                }
-                if let Some(valid) = chunk_data {
-                    assembled.extend_from_slice(&valid);
-                } else {
+                let offset = (chunk_idx as u64).saturating_mul(u64::from(manifest.chunk_size));
+                let expected_len = manifest
+                    .total_bytes
+                    .saturating_sub(offset)
+                    .min(u64::from(manifest.chunk_size))
+                    as usize;
+                let ok = self
+                    .fetch_and_append_chunk(
+                        &mut writer,
+                        &mut providers,
+                        model_id,
+                        shard_name,
+                        chunk_idx,
+                        expected_len,
+                        expected_hash,
+                    )
+                    .await?;
+                if !ok {
                     all_chunks_ok = false;
                     break;
                 }
             }
 
-            if !all_chunks_ok
-                || assembled.len() as u64 != manifest.total_bytes
-                || num_chunks != manifest.chunk_blake3_hashes.len()
-            {
+            if !all_chunks_ok || num_chunks != manifest.chunk_blake3_hashes.len() {
+                if let Some(w) = writer.take() {
+                    let _ = tokio::task::spawn_blocking(move || drop(w)).await;
+                }
                 continue;
             }
 
+            let Some(w) = writer.take() else {
+                continue;
+            };
             let expected_root = manifest.root_blake3;
+            let expected_total = manifest.total_bytes;
             let dest = dest_path.to_path_buf();
-            let written = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
-                let actual_root = *blake3::hash(&assembled).as_bytes();
-                if actual_root != expected_root {
-                    return Ok(false);
-                }
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let part = dest.with_extension("safetensors.part");
-                std::fs::write(&part, &assembled)?;
-                std::fs::rename(&part, &dest)?;
-                Ok(true)
+            let written = tokio::task::spawn_blocking(move || {
+                w.finalize_to(&dest, expected_root, expected_total)
             })
             .await
-            .map_err(|e| DiscoveryError::Transport(format!("shard write panicked: {e}")))?
-            .map_err(|e| DiscoveryError::Transport(format!("writing shard: {e}")))?;
+            .map_err(|e| DiscoveryError::Transport(format!("shard finalize panicked: {e}")))?
+            .map_err(|e| DiscoveryError::Transport(format!("finalizing shard: {e}")))?;
 
             if written {
                 let _ = self.shard_catalog.register_shard(
@@ -429,6 +491,88 @@ impl ControlPlaneNetwork {
         }
 
         Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_and_append_chunk(
+        &self,
+        writer: &mut Option<ShardPartWriter>,
+        providers: &mut Vec<String>,
+        model_id: &str,
+        shard_name: &str,
+        chunk_idx: usize,
+        expected_len: usize,
+        expected_hash: [u8; 32],
+    ) -> DiscoveryResult<bool> {
+        let mut chunk_written = false;
+        let mut failed_peers = Vec::new();
+        for peer in providers.iter() {
+            let req = Message::ShardChunkRequest(ShardChunkRequest {
+                model_id: model_id.to_string(),
+                shard_name: shard_name.to_string(),
+                chunk_index: chunk_idx as u32,
+            });
+            match self.transport.request(peer, &req).await {
+                Ok(Message::ShardChunkResponse(resp))
+                    if resp.model_id == model_id
+                        && resp.shard_name == shard_name
+                        && resp.chunk_index == chunk_idx as u32
+                        && resp.data.len() == expected_len =>
+                {
+                    let Some(mut w) = writer.take() else {
+                        return Err(DiscoveryError::Transport(
+                            "internal shard writer state missing".into(),
+                        ));
+                    };
+                    let data = resp.data;
+                    let (returned_writer, verified) = tokio::task::spawn_blocking(
+                        move || -> std::io::Result<(ShardPartWriter, bool)> {
+                            let actual = *blake3::hash(&data).as_bytes();
+                            if actual != expected_hash {
+                                return Ok((w, false));
+                            }
+                            w.append_chunk(&data)?;
+                            Ok((w, true))
+                        },
+                    )
+                    .await
+                    .map_err(|e| DiscoveryError::Transport(format!("shard write panicked: {e}")))?
+                    .map_err(|e| DiscoveryError::Transport(format!("writing shard chunk: {e}")))?;
+                    *writer = Some(returned_writer);
+
+                    if verified {
+                        chunk_written = true;
+                        break;
+                    }
+                    warn!(
+                        peer = %short(peer),
+                        shard = %shard_name,
+                        chunk = chunk_idx,
+                        "rejecting P2P shard chunk with mismatched BLAKE3 digest"
+                    );
+                    failed_peers.push(peer.clone());
+                }
+                Ok(Message::ShardChunkResponse(resp)) => {
+                    warn!(
+                        peer = %short(peer),
+                        shard = %shard_name,
+                        chunk = chunk_idx,
+                        got_len = resp.data.len(),
+                        expected_len,
+                        "rejecting P2P shard chunk with unexpected metadata or length"
+                    );
+                    failed_peers.push(peer.clone());
+                }
+                Ok(_) | Err(_) => {
+                    failed_peers.push(peer.clone());
+                }
+            }
+        }
+        if !failed_peers.is_empty() {
+            providers.retain(|p| !failed_peers.contains(p));
+            providers.extend(failed_peers);
+        }
+        Ok(chunk_written)
     }
 }
 
