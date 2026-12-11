@@ -807,6 +807,7 @@ dependencies = [
  "blake3",
  "bytes",
  "ed25519-dalek",
+ "getrandom 0.2.17",
  "hickory-resolver",
  "libc",
  "protocol",
@@ -820,6 +821,8 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

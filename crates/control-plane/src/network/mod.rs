@@ -21,6 +21,7 @@ mod admission;
 mod handler;
 mod lan_dns;
 pub mod p2p_weights;
+mod receipt_key;
 mod rtt_receipts;
 
 #[cfg(test)]
@@ -48,7 +49,6 @@ use protocol::{
     NodeRole, PeerCapability, PeerId, PeerRecord, PeerRegister, PublishCentroids, RegisterAck,
 };
 use rtt_receipts::{spawn_receipt_worker, PendingWorkReceipt, RttStats, WorkReceiptObserver};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -252,20 +252,15 @@ impl ControlPlaneNetwork {
             let admitted = admitted_peers.clone();
             Arc::new(move |peer: &PeerId| lock(&admitted).contains(peer)) as AdmissionGate
         });
+        let receipt_signing_key =
+            receipt_key::load_or_create_receipt_signing_key(cfg.transport.identity_dir.as_deref())?;
+        let receipt_verifying_key = receipt_signing_key.verifying_key();
         let transport = QuicTransport::bind_with_admission_gate(
             cfg.listen_addr,
             cfg.transport.clone(),
             handler.clone(),
             admission_gate,
         )?;
-        let mut seed = [0u8; 32];
-        let mut hasher = Sha256::new();
-        hasher.update(transport.local_peer_id().as_bytes());
-        hasher.update(cfg.listen_addr.to_string().as_bytes());
-        let digest = hasher.finalize();
-        seed.copy_from_slice(&digest);
-        let receipt_signing_key = SigningKey::from_bytes(&seed);
-        let receipt_verifying_key = receipt_signing_key.verifying_key();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (receipt_tx, receipt_rx) = mpsc::channel::<PendingWorkReceipt>(256);
 

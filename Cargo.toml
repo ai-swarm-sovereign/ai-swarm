@@ -74,6 +74,7 @@ toml = "0.8"
 url = "2.5"
 getrandom = "0.2"
 subtle = "2.6"
+zeroize = { version = "1.8", features = ["derive"] }
 
 [profile.release]
 opt-level = 3

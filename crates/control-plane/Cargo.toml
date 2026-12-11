@@ -24,8 +24,19 @@ blake3.workspace = true
 hickory-resolver.workspace = true
 bytes.workspace = true
 subtle.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+] }
 
 [dev-dependencies]
