@@ -96,3 +96,14 @@ jobs:
         run: docker compose -f docker-compose.yml -f deploy/compose/docker-compose.gpu.yml config --quiet
       - name: Validate Open WebUI override
         run: docker compose -f docker-compose.yml -f examples/open-webui/docker-compose.override.yml config --quiet
+
+  docker:
+    name: Docker Runtime Smoke Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build runtime image
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: docker build --target runtime -t harmony:ci-smoke .

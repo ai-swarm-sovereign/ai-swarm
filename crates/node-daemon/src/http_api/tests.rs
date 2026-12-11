@@ -1387,6 +1387,18 @@ async fn test_healthz_returns_200_ok_without_active_workers_or_auth() {
 }
 
 #[tokio::test]
+async fn test_readyz_returns_ready_with_local_engine_without_auth() {
+    use super::dashboard_metrics::readyz;
+
+    let state = test_state(Some("strict-bearer-secret".into())).await;
+    let resp = readyz(State(state.clone())).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body, serde_json::json!({"status": "ready", "ready": true}));
+    state.net.shutdown().await;
+}
+
+#[tokio::test]
 async fn test_default_rag_and_deep_research_top_k_is_capped_at_4_and_enforces_context_budget() {
     use super::rag_research::{
         build_rag_prompt_plan, resolve_deep_research_top_k, resolve_rag_top_k, DEFAULT_RAG_TOP_K,

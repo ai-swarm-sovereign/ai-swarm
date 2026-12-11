@@ -33,7 +33,7 @@ use chat::chat_completions;
 pub(crate) use chat::{prompt_from_messages, truncate_at_stop};
 use compute_plane::SwarmTokenizer;
 use control_plane::ControlPlaneNetwork;
-use dashboard_metrics::{dashboard, healthz, metrics, root};
+use dashboard_metrics::{dashboard, healthz, metrics, readyz, root};
 use knowledge_plane::{DeterministicHashEmbedder, EmbeddingProvider};
 use protocol::{DraftGenerator, GrammarConstraint, PeerCapability, QueryAnswerer, SessionId};
 pub(crate) use rag_research::{
@@ -571,6 +571,7 @@ fn build_http_router(state: HttpApiState) -> Router {
     Router::new()
         .route("/", get(root))
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/dashboard", get(dashboard))
         .route("/assets/{*path}", get(web_assets::serve_asset))
         .route("/metrics", get(metrics))

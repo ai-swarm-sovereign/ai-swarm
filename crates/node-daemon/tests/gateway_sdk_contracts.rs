@@ -1384,3 +1384,138 @@ async fn test_gateway_payloads_align_with_ts_and_python_sdk_phase9_schemas() {
     let _ = server.await;
     node.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_readyz_reports_warming_up_then_ready_without_auth_or_sensitive_metadata() {
+    use protocol::{ExecutionMode, LoadMetrics, NodeRole, PeerCapability, PeerRegister};
+
+    let gateway = Orchestrator::start(Config {
+        mode: NodeMode::Client,
+        listen_addr: "127.0.0.1:0".into(),
+        ping_interval_ms: 100,
+        quic_timeout_ms: 2000,
+        probe_environment: false,
+        total_layers: Some(8),
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("start client gateway");
+
+    let tok = load_tokenizer(None).expect("tokenizer");
+    let swarm_vocab_fp = tok.vocab_fingerprint();
+    let state = HttpApiState::new(
+        gateway.network().clone(),
+        ClientConfig {
+            total_layers: 8,
+            ..ClientConfig::default()
+        },
+        None,
+        gateway.drafter(),
+        tok,
+        Duration::from_secs(2),
+        16,
+        vec!["swarm-auto".to_string()],
+        gateway.peer_id().clone(),
+        Some(8),
+        Some("strict-readyz-secret".to_string()),
+        None,
+    )
+    .with_credentials_context(Some("cluster-secret-must-not-leak".to_string()), false);
+
+    let addr = free_addr();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server = spawn_http_api(state, addr, shutdown_rx);
+    let base_url = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    for _ in 0..40 {
+        if http.get(format!("{base_url}/healthz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let unauth_models = http
+        .get(format!("{base_url}/v1/models"))
+        .send()
+        .await
+        .expect("unauth models");
+    assert_eq!(unauth_models.status().as_u16(), 401);
+
+    let warming = http
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .expect("warming readyz");
+    assert_eq!(warming.status().as_u16(), 503);
+    assert_eq!(
+        warming.json::<Value>().await.expect("warming json"),
+        json!({"status": "warming_up", "ready": false})
+    );
+
+    let make_worker = |peer_id: &str, start: u16, end: u16| PeerRegister {
+        capability: PeerCapability {
+            peer_id: peer_id.to_string(),
+            available_ram_mb: 1024,
+            available_vram_mb: 0,
+            compute_score: 1.0,
+            rtt_bucket_ms: 1,
+            layer_range: LayerRange { start, end },
+            quantization_capable: true,
+            uptime_pct: 100.0,
+            execution_mode: ExecutionMode::TensorSlice,
+            listen_addr: "127.0.0.1:7777".to_string(),
+            vocab_fingerprint: swarm_vocab_fp,
+            answers_subqueries: false,
+            token_input: start == 0,
+            total_layers: Some(8),
+            advertised_models: vec!["swarm-auto".to_string()],
+            specialization: protocol::ComputeSpecialization::default(),
+            advertised_adapters: Vec::new(),
+            activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        },
+        role: NodeRole::ComputeWorker,
+        load: LoadMetrics::default(),
+        knowledge: None,
+        admission: None,
+        kv_prefix_bloom: Vec::new(),
+        kv_block_tokens: 0,
+    };
+
+    gateway
+        .network()
+        .registry()
+        .register("worker-stage-0", make_worker("worker-stage-0", 0, 4))
+        .expect("register stage 0");
+    let partial = http
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .expect("partial readyz");
+    assert_eq!(partial.status().as_u16(), 503);
+    assert_eq!(
+        partial.json::<Value>().await.expect("partial json"),
+        json!({"status": "warming_up", "ready": false})
+    );
+
+    gateway
+        .network()
+        .registry()
+        .register("worker-stage-1", make_worker("worker-stage-1", 4, 8))
+        .expect("register stage 1");
+    let ready = http
+        .get(format!("{base_url}/readyz"))
+        .send()
+        .await
+        .expect("ready readyz");
+    assert_eq!(ready.status().as_u16(), 200);
+    assert_eq!(
+        ready.json::<Value>().await.expect("ready json"),
+        json!({"status": "ready", "ready": true})
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+    gateway.shutdown().await;
+}

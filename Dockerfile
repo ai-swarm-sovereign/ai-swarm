@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
+# Verified multi-arch Bookworm Rust toolchain (Cargo.lock v4 + workspace crate MSRV >= 1.90).
 FROM rust:1.100-bookworm AS builder
 
 ARG FEATURES=""

@@ -14,5 +14,10 @@ spec:
       params:
         format:
           - prom
+      authorization:
+        type: Bearer
+        credentials:
+          name: harmony-cluster
+          key: api-key
       interval: 15s
       scrapeTimeout: 5s

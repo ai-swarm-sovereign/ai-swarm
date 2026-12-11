@@ -29,6 +29,36 @@ pub(super) async fn healthz() -> Response {
     (axum::http::StatusCode::OK, Json(json!({ "status": "ok" }))).into_response()
 }
 
+pub(super) async fn readyz(State(state): State<HttpApiState>) -> Response {
+    let ready = if state.local_handler.is_some() {
+        true
+    } else {
+        let peers = state.net.registry().registered();
+        let total_layers = infer_total_layers(&peers)
+            .ok()
+            .flatten()
+            .or(state.total_layers_hint);
+        let (_, coverage_ratio) = layer_coverage(&peers, total_layers);
+        coverage_ratio >= 1.0
+            || peers
+                .iter()
+                .any(|p| p.execution_mode == ExecutionMode::WholeModelToken)
+    };
+    let (status_code, status_label) = if ready {
+        (axum::http::StatusCode::OK, "ready")
+    } else {
+        (axum::http::StatusCode::SERVICE_UNAVAILABLE, "warming_up")
+    };
+    (
+        status_code,
+        Json(json!({
+            "status": status_label,
+            "ready": ready,
+        })),
+    )
+        .into_response()
+}
+
 pub(super) async fn models(State(state): State<HttpApiState>, headers: HeaderMap) -> Response {
     if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
         return *resp;

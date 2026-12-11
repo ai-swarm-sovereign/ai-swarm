@@ -128,3 +128,56 @@ fn test_docker_compose_stack_and_observability_files() {
         );
     }
 }
+
+#[test]
+fn test_dockerfile_ci_and_k8s_readiness_manifests() {
+    let root = workspace_root();
+
+    let dockerfile = must_read(&root.join("Dockerfile"));
+    assert!(
+        dockerfile.contains("FROM rust:1.100-bookworm AS builder"),
+        "Dockerfile must use a verified Bookworm Rust builder image matching workspace MSRV / Cargo.lock v4"
+    );
+    assert!(
+        dockerfile.contains("FROM debian:bookworm-slim AS runtime")
+            && dockerfile.contains("ca-certificates")
+            && dockerfile.contains("USER 10001:10001"),
+        "Dockerfile runtime stage must keep debian:bookworm-slim, ca-certificates, and non-root execution"
+    );
+
+    let ci = must_read(&root.join(".github/workflows/ci.yml"));
+    assert!(
+        ci.contains("docker build --target runtime"),
+        ".github/workflows/ci.yml must include a `docker build --target runtime` smoke check"
+    );
+
+    let gw = must_read(&root.join("deploy/k8s/gateway-deployment.yaml"));
+    assert!(
+        gw.contains("path: /readyz") && !gw.contains("path: /v1/models"),
+        "gateway-deployment.yaml readinessProbe must target unauthenticated /readyz rather than auth-gated /v1/models"
+    );
+    assert!(
+        gw.contains("path: /healthz"),
+        "gateway-deployment.yaml livenessProbe must target /healthz"
+    );
+    assert!(
+        gw.contains("HARMONY_API_KEY")
+            && gw.contains("name: harmony-cluster")
+            && gw.contains("key: api-key"),
+        "gateway-deployment.yaml must mount HARMONY_API_KEY from harmony-cluster secret"
+    );
+
+    let secret = must_read(&root.join("deploy/k8s/secret.example.yaml"));
+    assert!(
+        secret.contains("cluster-secret:") && secret.contains("api-key:"),
+        "deploy/k8s/secret.example.yaml must define both cluster-secret and api-key"
+    );
+
+    let sm = must_read(&root.join("deploy/k8s/servicemonitor.yaml"));
+    assert!(
+        sm.contains("type: Bearer")
+            && sm.contains("name: harmony-cluster")
+            && sm.contains("key: api-key"),
+        "deploy/k8s/servicemonitor.yaml must configure Bearer secret credentials for authenticated /metrics scrapes"
+    );
+}
