@@ -84,10 +84,8 @@ async fn prepare_model_metadata_with_base(
     cache_root: Option<&Path>,
     base_url: &str,
 ) -> Result<HfModelMetadata> {
-    if repo_id.trim().is_empty() {
-        bail!("--hf-model must not be empty");
-    }
-    let cache_dir = model_cache_dir(repo_id, cache_root);
+    validate_repo_id(repo_id)?;
+    let cache_dir = model_cache_dir(repo_id, cache_root)?;
     let client = reqwest::Client::new();
 
     download_if_missing(&client, base_url, repo_id, "config.json", &cache_dir, false)
@@ -157,6 +155,7 @@ async fn fetch_slice_artifacts_with_p2p_and_base(
     include_exit_head: bool,
     p2p_net: Option<&control_plane::ControlPlaneNetwork>,
 ) -> Result<PathBuf> {
+    validate_repo_id(repo_id)?;
     if !range.is_valid() {
         bail!("invalid layer range {}..{}", range.start, range.end);
     }
@@ -175,6 +174,9 @@ async fn fetch_slice_artifacts_with_p2p_and_base(
     };
 
     for shard in shards {
+        if !control_plane::is_valid_shard_name(&shard) {
+            bail!("invalid shard filename '{shard}'");
+        }
         let target = metadata.cache_dir.join(&shard);
         let exists = tokio::fs::try_exists(&target)
             .await
@@ -236,6 +238,11 @@ pub(crate) fn needed_shards_for_range(
         let Some(shard_name) = shard.as_str() else {
             continue;
         };
+        if !control_plane::is_valid_shard_name(shard_name) {
+            bail!(
+                "invalid shard filename '{shard_name}' for tensor '{tensor}' in model.safetensors.index.json"
+            );
+        }
         if is_needed_tensor(tensor, range, total_layers, has_lm_head, include_exit_head) {
             shards.insert(shard_name.to_string());
         }
@@ -283,24 +290,52 @@ fn is_needed_tensor(
     needs_head && !has_lm_head && name == "model.embed_tokens.weight"
 }
 
-fn model_cache_dir(repo_id: &str, cache_root: Option<&Path>) -> PathBuf {
+pub(crate) fn validate_repo_id(repo_id: &str) -> Result<&str> {
+    if repo_id.trim().is_empty() {
+        bail!("--hf-model must not be empty");
+    }
+    let segments: Vec<&str> = repo_id.split('/').collect();
+    if segments.is_empty() || segments.len() > 2 {
+        bail!("invalid Hugging Face repo_id '{repo_id}': expected 1 or 2 path segments");
+    }
+    for seg in segments {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            bail!("invalid Hugging Face repo_id '{repo_id}': disallowed segment '{seg}'");
+        }
+    }
+    Ok(repo_id)
+}
+
+fn model_cache_dir(repo_id: &str, cache_root: Option<&Path>) -> Result<PathBuf> {
     let root = cache_root
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(".hf-cache"));
-    root.join(sanitize_repo_id(repo_id))
+    Ok(root.join(sanitize_repo_id(repo_id)?))
 }
 
-fn sanitize_repo_id(repo_id: &str) -> String {
-    repo_id
+fn sanitize_repo_id(repo_id: &str) -> Result<String> {
+    let valid = validate_repo_id(repo_id)?;
+    let sanitized: String = valid
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect()
+        .map(|c| if c == '/' { '-' } else { c })
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        bail!("invalid Hugging Face repo_id '{repo_id}'");
+    }
+    Ok(sanitized)
+}
+
+fn is_allowed_artifact_rel_path(rel_path: &str) -> bool {
+    matches!(
+        rel_path,
+        "config.json" | "tokenizer.json" | "model.safetensors.index.json"
+    ) || control_plane::is_valid_shard_name(rel_path)
 }
 
 fn hf_url(base: &str, repo_id: &str, rel_path: &str) -> String {
@@ -320,6 +355,10 @@ async fn download_if_missing(
     cache_dir: &Path,
     optional: bool,
 ) -> Result<bool> {
+    validate_repo_id(repo_id)?;
+    if !is_allowed_artifact_rel_path(rel_path) {
+        bail!("refusing unsafe Hugging Face artifact path '{rel_path}'");
+    }
     let target = cache_dir.join(rel_path);
     if tokio::fs::try_exists(&target)
         .await

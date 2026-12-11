@@ -73,6 +73,9 @@ pub(crate) async fn ensure_candle_shards_p2p(
     push_id("swarm-auto");
 
     for shard in shards {
+        if !control_plane::is_valid_shard_name(&shard) {
+            bail!("invalid shard filename '{shard}'");
+        }
         let target = model_dir.join(&shard);
         if tokio::fs::try_exists(&target).await.unwrap_or(false) {
             continue;
