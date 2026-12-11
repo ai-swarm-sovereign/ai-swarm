@@ -68,7 +68,7 @@ jobs:
       - uses: Jimver/cuda-toolkit@v0.2.22
         if: ${{ matrix.cuda == true && runner.os == 'Windows' }}
         with:
-          cuda: "13.2.0"
+          cuda: "12.6.0"
           method: network
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -92,6 +92,7 @@ jobs:
         shell: bash
         env:
           CUDA_COMPUTE_CAP: ${{ matrix.cuda == true && matrix.cuda_compute_cap || '' }}
+          NVCC_PREPEND_FLAGS: ${{ matrix.cuda == true && runner.os == 'Windows' && '-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH' || '' }}
         run: |
           if [ -n "${{ matrix.features }}" ]; then
             cargo build --release --locked --target "${{ matrix.target }}" --bin harmony --features "${{ matrix.features }}"
