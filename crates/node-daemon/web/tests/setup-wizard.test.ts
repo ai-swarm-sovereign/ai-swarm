@@ -4,6 +4,7 @@ import type { SetupRecommendation } from "../src/shared/types.js";
 
 function mountWizardDom(): void {
   document.body.className = "dashboard-page dashboard-body";
+  localStorage.clear();
   sessionStorage.clear();
   document.body.innerHTML = `
     <button class="btn" id="open-setup-wizard" type="button">Setup &amp; Models</button>

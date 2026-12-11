@@ -61,6 +61,7 @@ describe("ContextDrawerController (Phase 7 Red->Green)", () => {
   beforeEach(() => {
     mountChatDom();
     localStorage.clear();
+    sessionStorage.clear();
     vi.restoreAllMocks();
   });
 

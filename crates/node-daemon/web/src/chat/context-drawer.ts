@@ -1,4 +1,5 @@
 import {
+  ApiError,
   apiDeleteDocument,
   apiIngestDocumentJson,
   apiListDocuments,
@@ -11,6 +12,7 @@ import { escapeHtml } from "./message-list.js";
 export interface ContextDrawerOptions {
   onDocumentsChanged: () => void;
   onLayoutChange: () => void;
+  onUnauthorized?: (message: string) => void;
 }
 
 export class ContextDrawerController {
@@ -102,7 +104,10 @@ export class ContextDrawerController {
       this.renderPills();
       this.options.onDocumentsChanged();
       this.options.onLayoutChange();
-    } catch {
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        this.options.onUnauthorized?.(err.message);
+      }
       // Keep last known pills when gateway is unreachable
     }
   }
@@ -129,6 +134,9 @@ export class ContextDrawerController {
         : `Indexed ${data.filename || file.name} (${data.chunks_indexed ?? 0} chunks)`;
       await this.refreshDocuments(false);
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        this.options.onUnauthorized?.(err.message);
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.uploadStatus.textContent = `Upload failed (${file.name}): ${msg}`;
     }
@@ -211,7 +219,10 @@ export class ContextDrawerController {
             await apiDeleteDocument(id);
             this.attachedIds.delete(id);
             await this.refreshDocuments(false);
-          } catch {
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 401) {
+              this.options.onUnauthorized?.(err.message);
+            }
             // Retain state on transient error
           }
         })();
@@ -258,6 +269,9 @@ export class ContextDrawerController {
           this.modal.hidden = true;
           await this.refreshDocuments(false);
         } catch (err) {
+          if (err instanceof ApiError && err.status === 401) {
+            this.options.onUnauthorized?.(err.message);
+          }
           const msg = err instanceof Error ? err.message : String(err);
           this.uploadStatus.textContent = `Snippet failed: ${msg}`;
         }

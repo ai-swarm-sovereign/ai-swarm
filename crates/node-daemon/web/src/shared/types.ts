@@ -462,4 +462,35 @@ export interface SaveProfileRequest {
   trusted_providers?: string[];
 }
 
+export interface A2aAgentCard {
+  name: string;
+  description?: string;
+  url?: string;
+  version?: string;
+  capabilities?: Record<string, unknown>;
+}
+
+export interface A2aTaskRequest {
+  id?: string;
+  message: string;
+  document_ids?: string[];
+  max_iterations?: number;
+}
+
+export interface A2aTaskResponse {
+  id: string;
+  status: {
+    state: "submitted" | "working" | "completed" | "failed";
+    timestamp_ms: number;
+    message?: string;
+  };
+  artifacts?: Array<{
+    name: string;
+    index: number;
+    parts: Array<Record<string, unknown>>;
+    metadata?: Record<string, unknown>;
+  }>;
+}
+
+
 

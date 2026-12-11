@@ -164,6 +164,8 @@ describe("StreamTextSmoother (Red -> Green)", () => {
 
   it("renders thinking loader immediately on submit and finalizes partial stream on Stop click", async () => {
     vi.useRealTimers();
+    localStorage.clear();
+    sessionStorage.clear();
     document.body.className = "chat-page chat-body";
     document.body.innerHTML = `
       <section class="shell">

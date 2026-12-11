@@ -29,7 +29,10 @@
     <header>
       <div class="header-top">
         <h1>Harmony Sovereign Console</h1>
-        <a class="nav-link" href="/dashboard">Telemetry Dashboard</a>
+        <div class="header-actions">
+          <button type="button" class="btn-ghost" id="chat-token-btn">API Token</button>
+          <a class="nav-link" href="/dashboard">Telemetry Dashboard</a>
+        </div>
       </div>
       <div class="meta">
         <span class="badge" id="model">model: loading...</span>
@@ -66,6 +69,30 @@
         </div>
         <div class="doc-pills" id="context-doc-pills"></div>
         <div class="meta" id="context-upload-status"></div>
+      </section>
+
+      <section class="chat-auth-banner" id="chat-auth-banner" hidden>
+        <div class="chat-auth-copy">
+          <strong>API Token Required</strong>
+          <span class="meta" id="chat-auth-message">Enter your gateway API token (HARMONY_API_KEY) to unlock chat, RAG, and research.</span>
+        </div>
+        <div class="chat-auth-controls">
+          <input
+            id="chat-token-input"
+            type="password"
+            autocomplete="one-time-code"
+            spellcheck="false"
+            data-1p-ignore
+            data-lpignore="true"
+            data-bwignore
+            placeholder="Paste Bearer token (HARMONY_API_KEY)"
+          />
+          <button type="button" class="btn-ghost" id="chat-token-toggle-vis" aria-label="Show token" aria-pressed="false">Show</button>
+          <button type="button" class="btn-primary" id="chat-token-save">Save Token</button>
+          <button type="button" class="btn-ghost" id="chat-token-clear">Clear</button>
+          <button type="button" class="btn-ghost" id="chat-token-dismiss" aria-label="Dismiss token banner">Dismiss</button>
+        </div>
+        <div id="chat-token-error" class="chat-token-error" role="alert" hidden></div>
       </section>
 
       <div class="messages" id="messages"></div>

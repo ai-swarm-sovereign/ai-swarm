@@ -1,9 +1,11 @@
 import {
+  ApiError,
   apiChatStream,
   apiDeepResearchStream,
   apiGetModels,
   apiGetStatus,
   apiRagQuery,
+  getAuthToken,
   mustGetElementById,
   readSse,
 } from "../shared/api-client.js";
@@ -15,6 +17,7 @@ import type {
   SwarmStatus,
   TelemetryMeta,
 } from "../shared/types.js";
+import { ChatAuthBannerController } from "./auth-banner.js";
 import { ContextDrawerController } from "./context-drawer.js";
 import {
   buildCompactedMessages,
@@ -82,10 +85,18 @@ function updateContextBudgetPill(): void {
   contextBudgetPill.textContent = `~${total} / ${ragMaxContextTokens} tok · ${contextDrawer.getDedupCount()} deduplicated`;
 }
 
+const chatAuth = new ChatAuthBannerController({
+  onAuthenticated: () => {
+    void refreshMeta();
+    void contextDrawer.refreshDocuments(true);
+  },
+});
+
 // Instantiate ContextDrawerController synchronously BEFORE restoreState() or submit handlers bind.
 const contextDrawer = new ContextDrawerController({
   onDocumentsChanged: updateContextBudgetPill,
   onLayoutChange: () => scrollToBottom(messagesEl),
+  onUnauthorized: (msg) => chatAuth.handleUnauthorized(msg),
 });
 
 function persistState(): void {
@@ -188,9 +199,19 @@ async function refreshMeta(): Promise<void> {
     const ratio = Number(status.kv_compression_ratio || 1.0);
     const qMode = status.kv_quant_mode || "auto";
     kvBadgeEl.textContent = `KV: ${qMode === "fp16" ? "FP16" : "TurboQuant"} (${ratio.toFixed(2)}x)`;
+    if (status.api_auth_enabled && !getAuthToken()) {
+      chatAuth.handleUnauthorized("Bearer token required", false);
+    } else if (!status.api_auth_enabled) {
+      chatAuth.confirmAuthNotRequired();
+    }
     updateContextBudgetPill();
-  } catch {
-    modelEl.textContent = "model: unavailable";
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      modelEl.textContent = "model: auth required";
+      chatAuth.handleUnauthorized(err.message, false);
+    } else {
+      modelEl.textContent = "model: unavailable";
+    }
   }
 }
 
@@ -217,7 +238,11 @@ async function streamCompletion(
   );
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
-    card.body.innerHTML = renderMarkdown(`Error: ${err.error?.message ?? res.statusText}`);
+    const msg = err.error?.message ?? res.statusText;
+    if (res.status === 401) {
+      chatAuth.handleUnauthorized(msg, true);
+    }
+    card.body.innerHTML = renderMarkdown(`Error: ${msg}`);
     return null;
   }
 
@@ -328,7 +353,11 @@ async function runDeepResearch(
   );
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
-    card.body.innerHTML = renderMarkdown(`Error: ${err.error?.message ?? res.statusText}`);
+    const msg = err.error?.message ?? res.statusText;
+    if (res.status === 401) {
+      chatAuth.handleUnauthorized(msg, true);
+    }
+    card.body.innerHTML = renderMarkdown(`Error: ${msg}`);
     return;
   }
   let finalAnswer = "";
@@ -454,19 +483,29 @@ form.addEventListener("submit", (e) => {
       else await runChatOrRag(card, prompt, controller.signal, mode === "rag");
     } catch (err) {
       const isAbort = isAbortError(err, controller.signal);
-      card.body.innerHTML = isAbort
-        ? "<p><em>Generation cancelled (CancelSession sent to swarm).</em></p>"
-        : renderMarkdown(`Network error: ${err instanceof Error ? err.message : String(err)}`);
+      if (err instanceof ApiError && err.status === 401) {
+        chatAuth.handleUnauthorized(err.message, true);
+        card.body.innerHTML = renderMarkdown(
+          `Error: ${err.message}. Enter your API token in the banner above.`,
+        );
+      } else {
+        card.body.innerHTML = isAbort
+          ? "<p><em>Generation cancelled (CancelSession sent to swarm).</em></p>"
+          : renderMarkdown(`Network error: ${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
       activeSmoother = null;
       activeController = null;
       setGenerating(false);
       void refreshMeta();
-      promptEl.focus();
+      if (!chatAuth.isVisible()) {
+        promptEl.focus();
+      }
     }
   })();
 });
 
+chatAuth.initOnBoot();
 restoreState();
 void refreshMeta();
 void contextDrawer.refreshDocuments(true);

@@ -121,3 +121,78 @@ body.chat-body #messages {
   }
 }
 
+.header-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.header-actions .nav-link {
+  margin-left: 0;
+}
+
+.chat-auth-banner {
+  flex-shrink: 0;
+  border: 1px solid var(--warn);
+  background: var(--card);
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.chat-auth-banner[hidden] {
+  display: none;
+}
+
+.chat-auth-copy {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 0.86rem;
+  color: var(--ink);
+}
+
+.chat-auth-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.chat-auth-controls input {
+  flex: 1 1 260px;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-family: var(--mono);
+  font-size: 0.84rem;
+}
+
+.chat-auth-controls .btn-primary {
+  padding: 7px 13px;
+  border-radius: 8px;
+  font-size: 0.82rem;
+}
+
+.chat-token-error {
+  border: 1px solid #991b1b;
+  background: #261012;
+  color: var(--danger);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-family: var(--mono);
+  font-size: 0.78rem;
+}
+
+.chat-token-error[hidden] {
+  display: none;
+}
+
+

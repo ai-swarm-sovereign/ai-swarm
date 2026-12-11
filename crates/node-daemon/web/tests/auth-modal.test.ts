@@ -17,6 +17,7 @@ function mountDashboardAuthModalDom(): void {
 
 describe("AuthModalController & Dashboard Login Modal", () => {
   beforeEach(() => {
+    localStorage.clear();
     sessionStorage.clear();
     mountDashboardAuthModalDom();
     vi.restoreAllMocks();

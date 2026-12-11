@@ -1,7 +1,11 @@
 "use strict";
 (() => {
   // src/shared/api-client.ts
-  var TOKEN_KEY = "harmony.dashboard.token";
+  var LEGACY_SESSION_TOKEN_KEY = "harmony.dashboard.token";
+  function getAuthTokenStorageKey() {
+    const port = typeof window !== "undefined" ? window.location?.port : "";
+    return `harmony_api_token_${port || "default"}`;
+  }
   var ApiError = class extends Error {
     status;
     constructor(message, status) {
@@ -18,23 +22,67 @@
     return el;
   }
   function getAuthToken() {
+    const key = getAuthTokenStorageKey();
     try {
-      return sessionStorage.getItem(TOKEN_KEY) ?? "";
+      const token = localStorage.getItem(key);
+      if (token) return token;
     } catch {
-      return "";
+    }
+    try {
+      const legacy = sessionStorage.getItem(LEGACY_SESSION_TOKEN_KEY);
+      if (legacy) {
+        try {
+          localStorage.setItem(key, legacy);
+          sessionStorage.removeItem(LEGACY_SESSION_TOKEN_KEY);
+        } catch {
+        }
+        return legacy;
+      }
+    } catch {
+    }
+    return "";
+  }
+  function setAuthToken(token) {
+    const trimmed = token.trim();
+    const key = getAuthTokenStorageKey();
+    try {
+      if (!trimmed) localStorage.removeItem(key);
+      else localStorage.setItem(key, trimmed);
+    } catch {
+    }
+    try {
+      sessionStorage.removeItem(LEGACY_SESSION_TOKEN_KEY);
+    } catch {
     }
   }
   function authHeaders(extra = {}) {
-    const headers = { ...extra };
+    const headers = {};
+    if (extra instanceof Headers) {
+      extra.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(extra)) {
+      for (const [key, value] of extra) {
+        headers[key] = value;
+      }
+    } else {
+      Object.assign(headers, extra);
+    }
     const token = getAuthToken();
     if (token) headers.Authorization = `Bearer ${token}`;
     return headers;
   }
-  async function fetchJson(url, options = {}) {
-    const extraHeaders = options.headers && !Array.isArray(options.headers) && !(options.headers instanceof Headers) ? options.headers : {};
-    const res = await fetch(url, {
+  function apiFetch(url, options = {}) {
+    return fetch(url, {
       ...options,
-      headers: authHeaders({ Accept: "application/json", ...extraHeaders })
+      headers: authHeaders(options.headers)
+    });
+  }
+  async function fetchJson(url, options = {}) {
+    const extraHeaders = authHeaders(options.headers);
+    const res = await apiFetch(url, {
+      ...options,
+      headers: { Accept: "application/json", ...extraHeaders }
     });
     if (!res.ok) {
       const errBody = await res.json().catch(() => ({}));
@@ -101,13 +149,16 @@
       body: JSON.stringify(payload)
     });
   }
-  function apiChatStream(body, signal) {
-    return fetch("/v1/chat/completions", {
+  function apiChatCompletion(body, signal) {
+    return apiFetch("/v1/chat/completions", {
       method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
+      headers: { "Content-Type": "application/json" },
       signal,
       body: JSON.stringify(body)
     });
+  }
+  function apiChatStream(body, signal) {
+    return apiChatCompletion(body, signal);
   }
   function apiDeepResearchStream(params, signal) {
     const payload = {
@@ -118,16 +169,213 @@
     if (Array.isArray(params.document_ids) && params.document_ids.length > 0) {
       payload.document_ids = params.document_ids;
     }
-    return fetch("/v1/research/deep", {
+    return apiFetch("/v1/research/deep", {
       method: "POST",
-      headers: authHeaders({
+      headers: {
         "Content-Type": "application/json",
         Accept: "text/event-stream"
-      }),
+      },
       signal,
       body: JSON.stringify(payload)
     });
   }
+
+  // src/chat/auth-banner.ts
+  var CHAT_INVALID_TOKEN_MESSAGE = "Authentication failed: token does not match the gateway's active API token printed in your terminal.";
+  var ChatAuthBannerController = class {
+    bannerEl;
+    messageEl;
+    inputEl;
+    toggleVisBtn;
+    saveBtn;
+    clearBtn;
+    dismissBtn;
+    errorEl;
+    openBtn;
+    verifyToken;
+    onAuthenticated;
+    verifying = false;
+    constructor(options = {}) {
+      this.bannerEl = document.getElementById("chat-auth-banner");
+      this.messageEl = document.getElementById("chat-auth-message");
+      this.inputEl = document.getElementById("chat-token-input");
+      this.toggleVisBtn = document.getElementById("chat-token-toggle-vis");
+      this.saveBtn = document.getElementById("chat-token-save");
+      this.clearBtn = document.getElementById("chat-token-clear");
+      this.dismissBtn = document.getElementById("chat-token-dismiss");
+      this.errorEl = document.getElementById("chat-token-error");
+      this.openBtn = document.getElementById("chat-token-btn");
+      this.verifyToken = options.verifyToken ?? (() => apiGetModels());
+      this.onAuthenticated = options.onAuthenticated;
+      this.bindEvents();
+    }
+    initOnBoot() {
+      this.syncOpenButtonLabel();
+      this.syncClearButton();
+      if (!getAuthToken()) {
+        this.show(
+          "Enter your gateway API token (HARMONY_API_KEY) to authenticate chat, RAG, and research requests.",
+          false
+        );
+      } else {
+        this.hide();
+      }
+    }
+    isVisible() {
+      return Boolean(this.bannerEl && !this.bannerEl.hidden);
+    }
+    show(promptMessage, focusInput = true) {
+      if (!this.bannerEl) return;
+      const wasVisible = this.isVisible();
+      this.bannerEl.hidden = false;
+      if (this.messageEl && promptMessage) {
+        this.messageEl.textContent = promptMessage;
+      }
+      if (!wasVisible && this.inputEl) {
+        this.inputEl.type = "password";
+        this.syncToggleButton();
+        this.inputEl.value = getAuthToken();
+        if (focusInput) {
+          this.inputEl.focus();
+        }
+      }
+      this.syncClearButton();
+      this.syncOpenButtonLabel();
+    }
+    hide() {
+      if (!this.bannerEl) return;
+      this.bannerEl.hidden = true;
+      if (this.inputEl) {
+        this.inputEl.type = "password";
+        this.syncToggleButton();
+      }
+      this.clearError();
+      this.syncOpenButtonLabel();
+    }
+    confirmAuthNotRequired() {
+      if (!getAuthToken() && this.isVisible()) {
+        this.hide();
+      }
+    }
+    handleUnauthorized(serverMessage, focusInput = false) {
+      const clean = serverMessage?.trim();
+      const detail = clean ? `API token required (${clean}). Paste your gateway bearer token below.` : "API token required. Paste your gateway bearer token below.";
+      this.show(detail, focusInput);
+      if (getAuthToken()) {
+        this.showError(CHAT_INVALID_TOKEN_MESSAGE);
+      }
+      if (focusInput && this.inputEl) {
+        this.inputEl.focus();
+      }
+      this.syncOpenButtonLabel();
+    }
+    toggleVisibility() {
+      if (!this.inputEl) return;
+      this.inputEl.type = this.inputEl.type === "password" ? "text" : "password";
+      this.syncToggleButton();
+    }
+    clearToken() {
+      setAuthToken("");
+      if (this.inputEl) {
+        this.inputEl.value = "";
+        this.inputEl.focus();
+      }
+      this.clearError();
+      this.syncClearButton();
+      this.syncOpenButtonLabel();
+    }
+    async saveToken() {
+      if (this.verifying || !this.inputEl || !this.saveBtn) return false;
+      const candidate = this.inputEl.value.trim();
+      if (!candidate) {
+        this.showError("Please paste the API token printed in your gateway terminal.");
+        this.inputEl.focus();
+        return false;
+      }
+      this.verifying = true;
+      this.saveBtn.disabled = true;
+      this.saveBtn.textContent = "Verifying...";
+      this.clearError();
+      setAuthToken(candidate);
+      this.syncClearButton();
+      this.syncOpenButtonLabel();
+      try {
+        await this.verifyToken();
+        this.clearError();
+        this.hide();
+        this.onAuthenticated?.();
+        return true;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          this.showError(CHAT_INVALID_TOKEN_MESSAGE);
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.showError(`Failed to verify token: ${msg}`);
+        }
+        this.inputEl.focus();
+        return false;
+      } finally {
+        this.verifying = false;
+        this.saveBtn.disabled = false;
+        this.saveBtn.textContent = "Save Token";
+      }
+    }
+    showError(message) {
+      if (!this.errorEl) return;
+      this.errorEl.textContent = message;
+      this.errorEl.hidden = false;
+    }
+    clearError() {
+      if (!this.errorEl) return;
+      this.errorEl.textContent = "";
+      this.errorEl.hidden = true;
+    }
+    syncToggleButton() {
+      if (!this.inputEl || !this.toggleVisBtn) return;
+      const isVisible = this.inputEl.type === "text";
+      this.toggleVisBtn.textContent = isVisible ? "Hide" : "Show";
+      this.toggleVisBtn.setAttribute("aria-label", isVisible ? "Hide token" : "Show token");
+      this.toggleVisBtn.setAttribute("aria-pressed", isVisible ? "true" : "false");
+    }
+    syncClearButton() {
+      if (!this.clearBtn) return;
+      const hasStored = Boolean(getAuthToken());
+      const hasDraft = Boolean(this.inputEl?.value.trim());
+      this.clearBtn.disabled = !hasStored && !hasDraft;
+    }
+    syncOpenButtonLabel() {
+      if (!this.openBtn) return;
+      this.openBtn.textContent = getAuthToken() ? "API Token \u2713" : "API Token";
+    }
+    bindEvents() {
+      this.openBtn?.addEventListener("click", () => {
+        if (this.isVisible()) this.hide();
+        else this.show(void 0, true);
+      });
+      this.saveBtn?.addEventListener("click", () => {
+        void this.saveToken();
+      });
+      this.clearBtn?.addEventListener("click", () => {
+        this.clearToken();
+      });
+      this.dismissBtn?.addEventListener("click", () => {
+        this.hide();
+      });
+      this.toggleVisBtn?.addEventListener("click", () => {
+        this.toggleVisibility();
+      });
+      this.inputEl?.addEventListener("input", () => {
+        this.clearError();
+        this.syncClearButton();
+      });
+      this.inputEl?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void this.saveToken();
+        }
+      });
+    }
+  };
 
   // src/chat/message-list.ts
   function escapeHtml(s) {
@@ -410,7 +658,10 @@ ${prevSummary}` },
         this.renderPills();
         this.options.onDocumentsChanged();
         this.options.onLayoutChange();
-      } catch {
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          this.options.onUnauthorized?.(err.message);
+        }
       }
     }
     renderPills() {
@@ -430,6 +681,9 @@ ${prevSummary}` },
         this.uploadStatus.textContent = data.deduplicated ? `Deduplicated ${data.filename || file.name} (${data.chunks_indexed ?? 0} chunks)` : `Indexed ${data.filename || file.name} (${data.chunks_indexed ?? 0} chunks)`;
         await this.refreshDocuments(false);
       } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          this.options.onUnauthorized?.(err.message);
+        }
         const msg = err instanceof Error ? err.message : String(err);
         this.uploadStatus.textContent = `Upload failed (${file.name}): ${msg}`;
       }
@@ -501,7 +755,10 @@ ${prevSummary}` },
               await apiDeleteDocument(id);
               this.attachedIds.delete(id);
               await this.refreshDocuments(false);
-            } catch {
+            } catch (err) {
+              if (err instanceof ApiError && err.status === 401) {
+                this.options.onUnauthorized?.(err.message);
+              }
             }
           })();
           return;
@@ -541,6 +798,9 @@ ${prevSummary}` },
             this.modal.hidden = true;
             await this.refreshDocuments(false);
           } catch (err) {
+            if (err instanceof ApiError && err.status === 401) {
+              this.options.onUnauthorized?.(err.message);
+            }
             const msg = err instanceof Error ? err.message : String(err);
             this.uploadStatus.textContent = `Snippet failed: ${msg}`;
           }
@@ -804,9 +1064,16 @@ ${excerpts.join("\n\n")}`;
     const total = historyTokens + summaryTokens + docTokens + draftTokens;
     contextBudgetPill.textContent = `~${total} / ${ragMaxContextTokens} tok \xB7 ${contextDrawer.getDedupCount()} deduplicated`;
   }
+  var chatAuth = new ChatAuthBannerController({
+    onAuthenticated: () => {
+      void refreshMeta();
+      void contextDrawer.refreshDocuments(true);
+    }
+  });
   var contextDrawer = new ContextDrawerController({
     onDocumentsChanged: updateContextBudgetPill,
-    onLayoutChange: () => scrollToBottom(messagesEl)
+    onLayoutChange: () => scrollToBottom(messagesEl),
+    onUnauthorized: (msg) => chatAuth.handleUnauthorized(msg)
   });
   function persistState() {
     try {
@@ -896,9 +1163,19 @@ ${excerpts.join("\n\n")}`;
       const ratio = Number(status.kv_compression_ratio || 1);
       const qMode = status.kv_quant_mode || "auto";
       kvBadgeEl.textContent = `KV: ${qMode === "fp16" ? "FP16" : "TurboQuant"} (${ratio.toFixed(2)}x)`;
+      if (status.api_auth_enabled && !getAuthToken()) {
+        chatAuth.handleUnauthorized("Bearer token required", false);
+      } else if (!status.api_auth_enabled) {
+        chatAuth.confirmAuthNotRequired();
+      }
       updateContextBudgetPill();
-    } catch {
-      modelEl.textContent = "model: unavailable";
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        modelEl.textContent = "model: auth required";
+        chatAuth.handleUnauthorized(err.message, false);
+      } else {
+        modelEl.textContent = "model: unavailable";
+      }
     }
   }
   function isAbortError(err, signal) {
@@ -913,7 +1190,11 @@ ${excerpts.join("\n\n")}`;
     );
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      card.body.innerHTML = renderMarkdown(`Error: ${err.error?.message ?? res.statusText}`);
+      const msg = err.error?.message ?? res.statusText;
+      if (res.status === 401) {
+        chatAuth.handleUnauthorized(msg, true);
+      }
+      card.body.innerHTML = renderMarkdown(`Error: ${msg}`);
       return null;
     }
     let telemetry = null;
@@ -1005,7 +1286,11 @@ Error: ${ev.error.message ?? "stream error"}`);
     );
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      card.body.innerHTML = renderMarkdown(`Error: ${err.error?.message ?? res.statusText}`);
+      const msg = err.error?.message ?? res.statusText;
+      if (res.status === 401) {
+        chatAuth.handleUnauthorized(msg, true);
+      }
+      card.body.innerHTML = renderMarkdown(`Error: ${msg}`);
       return;
     }
     let finalAnswer = "";
@@ -1117,16 +1402,26 @@ Error: ${ev.error.message ?? "stream error"}`);
         else await runChatOrRag(card, prompt, controller.signal, mode === "rag");
       } catch (err) {
         const isAbort = isAbortError(err, controller.signal);
-        card.body.innerHTML = isAbort ? "<p><em>Generation cancelled (CancelSession sent to swarm).</em></p>" : renderMarkdown(`Network error: ${err instanceof Error ? err.message : String(err)}`);
+        if (err instanceof ApiError && err.status === 401) {
+          chatAuth.handleUnauthorized(err.message, true);
+          card.body.innerHTML = renderMarkdown(
+            `Error: ${err.message}. Enter your API token in the banner above.`
+          );
+        } else {
+          card.body.innerHTML = isAbort ? "<p><em>Generation cancelled (CancelSession sent to swarm).</em></p>" : renderMarkdown(`Network error: ${err instanceof Error ? err.message : String(err)}`);
+        }
       } finally {
         activeSmoother = null;
         activeController = null;
         setGenerating(false);
         void refreshMeta();
-        promptEl.focus();
+        if (!chatAuth.isVisible()) {
+          promptEl.focus();
+        }
       }
     })();
   });
+  chatAuth.initOnBoot();
   restoreState();
   void refreshMeta();
   void contextDrawer.refreshDocuments(true);

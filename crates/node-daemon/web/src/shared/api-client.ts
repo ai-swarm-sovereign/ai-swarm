@@ -1,4 +1,7 @@
 import type {
+  A2aAgentCard,
+  A2aTaskRequest,
+  A2aTaskResponse,
   ChatMessage,
   CredentialsAckResponse,
   DeepResearchRequest,
@@ -18,7 +21,12 @@ import type {
   WorkloadKind,
 } from "./types.js";
 
-const TOKEN_KEY = "harmony.dashboard.token";
+const LEGACY_SESSION_TOKEN_KEY = "harmony.dashboard.token";
+
+export function getAuthTokenStorageKey(): string {
+  const port = typeof window !== "undefined" ? window.location?.port : "";
+  return `harmony_api_token_${port || "default"}`;
+}
 
 export class ApiError extends Error {
   public readonly status: number;
@@ -46,37 +54,76 @@ export function normalizeHealthStatus(status: StageInfo["status"] | string | und
 }
 
 export function getAuthToken(): string {
+  const key = getAuthTokenStorageKey();
   try {
-    return sessionStorage.getItem(TOKEN_KEY) ?? "";
+    const token = localStorage.getItem(key);
+    if (token) return token;
   } catch {
-    return "";
+    // Ignore storage access errors
   }
+  try {
+    const legacy = sessionStorage.getItem(LEGACY_SESSION_TOKEN_KEY);
+    if (legacy) {
+      try {
+        localStorage.setItem(key, legacy);
+        sessionStorage.removeItem(LEGACY_SESSION_TOKEN_KEY);
+      } catch {
+        // Ignore migration errors
+      }
+      return legacy;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return "";
 }
 
 export function setAuthToken(token: string): void {
+  const trimmed = token.trim();
+  const key = getAuthTokenStorageKey();
   try {
-    if (!token) sessionStorage.removeItem(TOKEN_KEY);
-    else sessionStorage.setItem(TOKEN_KEY, token);
+    if (!trimmed) localStorage.removeItem(key);
+    else localStorage.setItem(key, trimmed);
   } catch {
     // Ignore storage quota / private browsing errors
   }
+  try {
+    sessionStorage.removeItem(LEGACY_SESSION_TOKEN_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
 }
 
-function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  const headers: Record<string, string> = { ...extra };
+export function authHeaders(extra: HeadersInit = {}): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (extra instanceof Headers) {
+    extra.forEach((value, key) => {
+      headers[key] = value;
+    });
+  } else if (Array.isArray(extra)) {
+    for (const [key, value] of extra) {
+      headers[key] = value;
+    }
+  } else {
+    Object.assign(headers, extra);
+  }
   const token = getAuthToken();
   if (token) headers.Authorization = `Bearer ${token}`;
   return headers;
 }
 
-export async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> {
-  const extraHeaders =
-    options.headers && !Array.isArray(options.headers) && !(options.headers instanceof Headers)
-      ? (options.headers as Record<string, string>)
-      : {};
-  const res = await fetch(url, {
+export function apiFetch(url: string, options: RequestInit = {}): Promise<Response> {
+  return fetch(url, {
     ...options,
-    headers: authHeaders({ Accept: "application/json", ...extraHeaders }),
+    headers: authHeaders(options.headers),
+  });
+}
+
+export async function fetchJson<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const extraHeaders = authHeaders(options.headers);
+  const res = await apiFetch(url, {
+    ...options,
+    headers: { Accept: "application/json", ...extraHeaders },
   });
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
@@ -86,8 +133,8 @@ export async function fetchJson<T>(url: string, options: RequestInit = {}): Prom
 }
 
 export async function fetchText(url: string, accept = "text/plain"): Promise<string> {
-  const res = await fetch(url, {
-    headers: authHeaders({ Accept: accept }),
+  const res = await apiFetch(url, {
+    headers: { Accept: accept },
   });
   if (!res.ok) {
     throw new ApiError(`${url} failed (${res.status})`, res.status);
@@ -210,22 +257,31 @@ export function apiRagQuery(params: RagQueryRequest, signal?: AbortSignal): Prom
   });
 }
 
-export function apiChatStream(
-  body: {
-    model: string;
-    stream: boolean;
-    max_tokens: number;
-    repetition_penalty: number;
-    messages: ChatMessage[];
-  },
+export interface ChatCompletionRequest {
+  model: string;
+  stream: boolean;
+  max_tokens: number;
+  repetition_penalty: number;
+  messages: ChatMessage[];
+}
+
+export function apiChatCompletion(
+  body: ChatCompletionRequest,
   signal?: AbortSignal,
 ): Promise<Response> {
-  return fetch("/v1/chat/completions", {
+  return apiFetch("/v1/chat/completions", {
     method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
+    headers: { "Content-Type": "application/json" },
     signal,
     body: JSON.stringify(body),
   });
+}
+
+export function apiChatStream(
+  body: ChatCompletionRequest,
+  signal?: AbortSignal,
+): Promise<Response> {
+  return apiChatCompletion(body, signal);
 }
 
 export function apiDeepResearchStream(params: DeepResearchRequest, signal?: AbortSignal): Promise<Response> {
@@ -237,14 +293,36 @@ export function apiDeepResearchStream(params: DeepResearchRequest, signal?: Abor
   if (Array.isArray(params.document_ids) && params.document_ids.length > 0) {
     payload.document_ids = params.document_ids;
   }
-  return fetch("/v1/research/deep", {
+  return apiFetch("/v1/research/deep", {
     method: "POST",
-    headers: authHeaders({
+    headers: {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
-    }),
+    },
     signal,
     body: JSON.stringify(payload),
+  });
+}
+
+export function apiGetAgentCard(): Promise<A2aAgentCard> {
+  return fetchJson<A2aAgentCard>("/.well-known/agent.json");
+}
+
+export function apiCreateA2aTask(
+  params: A2aTaskRequest,
+  signal?: AbortSignal,
+): Promise<A2aTaskResponse> {
+  return fetchJson<A2aTaskResponse>("/v1/a2a/tasks", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal,
+    body: JSON.stringify(params),
+  });
+}
+
+export function apiGetA2aTask(id: string, signal?: AbortSignal): Promise<A2aTaskResponse> {
+  return fetchJson<A2aTaskResponse>(`/v1/a2a/tasks/${encodeURIComponent(id)}`, {
+    signal,
   });
 }
 

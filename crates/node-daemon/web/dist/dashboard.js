@@ -1,7 +1,11 @@
 "use strict";
 (() => {
   // src/shared/api-client.ts
-  var TOKEN_KEY = "harmony.dashboard.token";
+  var LEGACY_SESSION_TOKEN_KEY = "harmony.dashboard.token";
+  function getAuthTokenStorageKey() {
+    const port = typeof window !== "undefined" ? window.location?.port : "";
+    return `harmony_api_token_${port || "default"}`;
+  }
   var ApiError = class extends Error {
     status;
     constructor(message, status) {
@@ -24,30 +28,67 @@
     return "HEALTHY";
   }
   function getAuthToken() {
+    const key = getAuthTokenStorageKey();
     try {
-      return sessionStorage.getItem(TOKEN_KEY) ?? "";
+      const token = localStorage.getItem(key);
+      if (token) return token;
     } catch {
-      return "";
     }
+    try {
+      const legacy = sessionStorage.getItem(LEGACY_SESSION_TOKEN_KEY);
+      if (legacy) {
+        try {
+          localStorage.setItem(key, legacy);
+          sessionStorage.removeItem(LEGACY_SESSION_TOKEN_KEY);
+        } catch {
+        }
+        return legacy;
+      }
+    } catch {
+    }
+    return "";
   }
   function setAuthToken(token) {
+    const trimmed = token.trim();
+    const key = getAuthTokenStorageKey();
     try {
-      if (!token) sessionStorage.removeItem(TOKEN_KEY);
-      else sessionStorage.setItem(TOKEN_KEY, token);
+      if (!trimmed) localStorage.removeItem(key);
+      else localStorage.setItem(key, trimmed);
+    } catch {
+    }
+    try {
+      sessionStorage.removeItem(LEGACY_SESSION_TOKEN_KEY);
     } catch {
     }
   }
   function authHeaders(extra = {}) {
-    const headers = { ...extra };
+    const headers = {};
+    if (extra instanceof Headers) {
+      extra.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(extra)) {
+      for (const [key, value] of extra) {
+        headers[key] = value;
+      }
+    } else {
+      Object.assign(headers, extra);
+    }
     const token = getAuthToken();
     if (token) headers.Authorization = `Bearer ${token}`;
     return headers;
   }
-  async function fetchJson(url, options = {}) {
-    const extraHeaders = options.headers && !Array.isArray(options.headers) && !(options.headers instanceof Headers) ? options.headers : {};
-    const res = await fetch(url, {
+  function apiFetch(url, options = {}) {
+    return fetch(url, {
       ...options,
-      headers: authHeaders({ Accept: "application/json", ...extraHeaders })
+      headers: authHeaders(options.headers)
+    });
+  }
+  async function fetchJson(url, options = {}) {
+    const extraHeaders = authHeaders(options.headers);
+    const res = await apiFetch(url, {
+      ...options,
+      headers: { Accept: "application/json", ...extraHeaders }
     });
     if (!res.ok) {
       const errBody = await res.json().catch(() => ({}));
@@ -56,8 +97,8 @@
     return await res.json();
   }
   async function fetchText(url, accept = "text/plain") {
-    const res = await fetch(url, {
-      headers: authHeaders({ Accept: accept })
+    const res = await apiFetch(url, {
+      headers: { Accept: accept }
     });
     if (!res.ok) {
       throw new ApiError(`${url} failed (${res.status})`, res.status);

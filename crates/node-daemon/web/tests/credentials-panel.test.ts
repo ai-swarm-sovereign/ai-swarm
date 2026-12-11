@@ -77,6 +77,7 @@ function makeStatus(overrides: Partial<SwarmStatus> = {}): SwarmStatus {
 
 describe("CredentialsController (One-Time Reveal, Downloads & Regeneration)", () => {
   beforeEach(() => {
+    localStorage.clear();
     sessionStorage.clear();
     mountCredentialsDom();
     vi.restoreAllMocks();
