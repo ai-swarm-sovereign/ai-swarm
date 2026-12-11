@@ -59,13 +59,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Jimver/cuda-toolkit@v0.2.22
-        if: ${{ matrix.cuda == true }}
+        if: ${{ matrix.cuda == true && runner.os == 'Linux' }}
+        with:
+          cuda: "12.6.0"
+          sub-packages: '["cuda-nvcc-12-6", "cuda-cudart-dev-12-6", "libcublas-dev-12-6", "cuda-nvrtc-dev-12-6", "libcurand-dev-12-6"]'
+      - uses: Jimver/cuda-toolkit@v0.2.22
+        if: ${{ matrix.cuda == true && runner.os == 'Windows' }}
         with:
           cuda: "12.6.0"
           method: network
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: ${{ matrix.cuda == true && runner.os == 'Windows' }}
+        with:
+          arch: x64
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
         shell: bash
