@@ -1057,7 +1057,7 @@ flowchart LR
 
 | Variable | Component | Default | Description |
 | --- | --- | --- | --- |
-| `HARMONY_CLUSTER_SECRET` | `node-daemon`, Compose | **Required in prod** (`dev-swarm-cluster-secret` in local Compose) | Shared secret deriving keyed BLAKE3 admission proofs on LAN beacons and `PeerRegister` handshakes (`--cluster-secret`). |
+| `HARMONY_CLUSTER_SECRET` | `node-daemon`, Compose | **Required** (set in `.env` for Compose; auto-generated on CLI non-loopback) | Shared secret deriving keyed BLAKE3 admission proofs on LAN beacons and `PeerRegister` handshakes (`--cluster-secret`). |
 | `HARMONY_CLUSTER_SECRET_FILE` | `node-daemon`, K8s | Unset | File path containing the shared cluster secret (`--cluster-secret-file`). |
 | `HARMONY_API_KEY` | `node-daemon`, Compose, TS SDK, MCP | `""` (disabled) | Bearer token enforced on `/v1/*` and machine-readable `/metrics` (`--api-key`). |
 | `HARMONY_ALLOWED_PEERS_FILE` | `node-daemon`, K8s | Unset | Dynamically reloaded newline-delimited 64-char SHA-256 peer allowlist (`--allowed-peers-file`). |

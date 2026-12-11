@@ -932,6 +932,15 @@ fn hex_encode_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Return `true` when `raw` matches a known public default cluster secret from docs/compose.
+pub fn is_public_default_cluster_secret(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "harmony-dev-cluster-secret" | "dev-swarm-cluster-secret"
+    )
+}
+
 /// Return `true` when `raw` is empty/whitespace or a known placeholder string.
 pub fn is_placeholder_secret(raw: &str) -> bool {
     let trimmed = raw.trim();

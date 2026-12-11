@@ -50,6 +50,15 @@ fn test_docker_compose_stack_and_observability_files() {
             "docker-compose.yml missing required token `{required}`"
         );
     }
+    assert!(
+        !compose.contains("dev-swarm-cluster-secret")
+            && !compose.contains("harmony-dev-cluster-secret"),
+        "docker-compose.yml must not contain a hardcoded default cluster secret"
+    );
+    assert!(
+        compose.contains("HARMONY_CLUSTER_SECRET:?"),
+        "docker-compose.yml must require HARMONY_CLUSTER_SECRET to be set explicitly"
+    );
 
     let gpu_compose = must_read(&root.join("deploy/compose/docker-compose.gpu.yml"));
     assert!(

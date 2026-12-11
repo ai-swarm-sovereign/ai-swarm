@@ -881,4 +881,13 @@ fn join_uri_and_no_anim_flags_parse_correctly() {
     let bare_no_anim = parse(&["--no-anim"]).unwrap();
     assert!(bare_no_anim.no_anim);
     assert!(bare_no_anim.is_bare_invocation());
+
+    let default_cfg: Config = parse(&[]).unwrap().into();
+    assert!(!default_cfg.allow_unauthenticated_cluster);
+
+    let unauth_args = parse(&["--allow-unauthenticated-cluster"]).unwrap();
+    assert!(unauth_args.allow_unauthenticated_cluster);
+    assert!(!unauth_args.is_bare_invocation());
+    let unauth_cfg: Config = unauth_args.into();
+    assert!(unauth_cfg.allow_unauthenticated_cluster);
 }

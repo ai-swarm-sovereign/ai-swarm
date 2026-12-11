@@ -565,6 +565,11 @@ pub struct CliArgs {
     #[arg(long, value_name = "PATH", global = true)]
     pub cluster_secret_file: Option<PathBuf>,
 
+    /// Explicitly allow binding without a shared `cluster_secret` or peer allowlist
+    /// (not recommended outside isolated local testing).
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub allow_unauthenticated_cluster: bool,
+
     /// Comma-separated allowlist of exact peer identities allowed to join.
     #[arg(long, value_delimiter = ',', value_name = "PEER_ID", global = true)]
     pub allowed_peers: Vec<String>,
@@ -697,6 +702,7 @@ impl CliArgs {
             && self.tokenizer_path.is_none()
             && self.cluster_secret.is_none()
             && self.cluster_secret_file.is_none()
+            && !self.allow_unauthenticated_cluster
             && self.allowed_peers.is_empty()
             && self.allowed_peers_file.is_none()
             && self.dns_seed.is_empty()

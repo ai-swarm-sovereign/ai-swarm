@@ -19,7 +19,7 @@ services:
       - contribute
     environment:
       RUST_LOG: ${RUST_LOG:-info}
-      HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:-dev-swarm-cluster-secret}
+      HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:?Set HARMONY_CLUSTER_SECRET in .env (e.g. openssl rand -hex 32)}
       RAYON_NUM_THREADS: "${RAYON_NUM_THREADS:-4}"
     ports:
       - "7777:7777/udp"
@@ -58,7 +58,7 @@ services:
       - contribute
     environment:
       RUST_LOG: ${RUST_LOG:-info}
-      HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:-dev-swarm-cluster-secret}
+      HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:?Set HARMONY_CLUSTER_SECRET in .env (e.g. openssl rand -hex 32)}
       RAYON_NUM_THREADS: "${RAYON_NUM_THREADS:-4}"
     ports:
       - "7778:7778/udp"
@@ -99,7 +99,7 @@ services:
       - 0.0.0.0:8000
     environment:
       RUST_LOG: ${RUST_LOG:-info}
-      HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:-dev-swarm-cluster-secret}
+      HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:?Set HARMONY_CLUSTER_SECRET in .env (e.g. openssl rand -hex 32)}
       HARMONY_API_KEY: ${HARMONY_API_KEY:-}
       RAYON_NUM_THREADS: "${RAYON_NUM_THREADS:-4}"
     ports:

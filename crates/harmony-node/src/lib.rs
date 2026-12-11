@@ -303,6 +303,7 @@ pub struct SwarmNodeBuilder {
     bootstrap_peers: Vec<String>,
     dns_seeds: Vec<String>,
     cluster_secret: Option<String>,
+    allow_unauthenticated_cluster: bool,
     knowledge_dir: Option<PathBuf>,
     in_memory_docs: Vec<(String, String)>,
     embedder: Option<Arc<dyn EmbeddingProvider>>,
@@ -322,6 +323,7 @@ impl SwarmNodeBuilder {
             bootstrap_peers: Vec::new(),
             dns_seeds: Vec::new(),
             cluster_secret: None,
+            allow_unauthenticated_cluster: false,
             knowledge_dir: None,
             in_memory_docs: Vec::new(),
             embedder: None,
@@ -355,6 +357,13 @@ impl SwarmNodeBuilder {
         self
     }
 
+    /// Explicitly permit binding a non-loopback socket without a shared `cluster_secret`.
+    /// Not recommended outside isolated local testing.
+    pub fn allow_unauthenticated_cluster(mut self, allow: bool) -> Self {
+        self.allow_unauthenticated_cluster = allow;
+        self
+    }
+
     /// Index all `.md` and `.txt` files under `dir` and support hot-reloading via [`SwarmContributorNode::reindex`].
     pub fn knowledge_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.knowledge_dir = Some(dir.into());
@@ -380,6 +389,15 @@ impl SwarmNodeBuilder {
     /// Build the local vector store, bind the QUIC endpoint, authenticate with bootstrap peers,
     /// and advertise LSH centroids to the swarm.
     pub async fn build(self) -> Result<SwarmContributorNode, SwarmNodeError> {
+        if !self.listen_addr.ip().is_loopback()
+            && self.cluster_secret.is_none()
+            && !self.allow_unauthenticated_cluster
+        {
+            return Err(SwarmNodeError::Network(format!(
+                "refusing to bind non-loopback address {} without .cluster_secret(...) or explicit .allow_unauthenticated_cluster(true)",
+                self.listen_addr
+            )));
+        }
         let embedder: Arc<dyn EmbeddingProvider> = self
             .embedder
             .unwrap_or_else(|| Arc::new(DeterministicHashEmbedder::new(DEFAULT_EMBEDDING_DIM)));

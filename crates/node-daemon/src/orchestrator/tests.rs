@@ -565,3 +565,159 @@ async fn test_gateway_with_candle_tokenizer_kind_and_no_assigned_layers_clamps_s
     assert!(!cfg.specu_progressive);
     gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn non_loopback_auto_generates_and_persists_cluster_secret() {
+    let dir_probe =
+        std::env::temp_dir().join(format!("harmony-nonloopback-probe-{}", std::process::id()));
+    let dir_noprobing = std::env::temp_dir().join(format!(
+        "harmony-nonloopback-noprobing-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir_probe);
+    let _ = std::fs::remove_dir_all(&dir_noprobing);
+
+    let node_probe = Orchestrator::start(Config {
+        mode: NodeMode::SwarmNode,
+        layers: Some((0, 4)),
+        total_layers: Some(4),
+        listen_addr: "0.0.0.0:0".into(),
+        data_dir: Some(dir_probe.clone()),
+        probe_environment: true,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("non-loopback seed with probe_environment=true must auto-generate cluster.secret");
+    let secret_probe = node_probe
+        .cluster_secret()
+        .expect("cluster secret must be populated")
+        .to_string();
+    assert_eq!(secret_probe.len(), 64);
+    assert!(dir_probe.join("cluster.secret").is_file());
+    assert!(node_probe
+        .join_uri()
+        .is_some_and(|u| u.starts_with("swarm://") && u.contains(&secret_probe)));
+    assert!(node_probe.network().has_admission_control());
+    node_probe.shutdown().await;
+
+    let node_noprobing = Orchestrator::start(Config {
+        mode: NodeMode::SwarmNode,
+        layers: Some((0, 4)),
+        total_layers: Some(4),
+        listen_addr: "0.0.0.0:0".into(),
+        data_dir: Some(dir_noprobing.clone()),
+        probe_environment: false,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("non-loopback seed with data_dir must auto-generate cluster.secret even when probe_environment=false");
+    let secret_noprobing = node_noprobing
+        .cluster_secret()
+        .expect("cluster secret must be populated")
+        .to_string();
+    assert_eq!(secret_noprobing.len(), 64);
+    assert!(dir_noprobing.join("cluster.secret").is_file());
+    assert!(node_noprobing.network().has_admission_control());
+    node_noprobing.shutdown().await;
+
+    let node_ephemeral = Orchestrator::start(Config {
+        mode: NodeMode::SwarmNode,
+        layers: Some((0, 4)),
+        total_layers: Some(4),
+        listen_addr: "0.0.0.0:0".into(),
+        data_dir: None,
+        probe_environment: false,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("non-loopback seed without data_dir must generate ephemeral CSPRNG secret");
+    assert_eq!(node_ephemeral.cluster_secret().map(str::len), Some(64));
+    assert!(node_ephemeral.network().has_admission_control());
+    node_ephemeral.shutdown().await;
+
+    let _ = std::fs::remove_dir_all(&dir_probe);
+    let _ = std::fs::remove_dir_all(&dir_noprobing);
+}
+
+#[tokio::test]
+async fn non_loopback_allows_unauthenticated_when_opt_in_flag_set() {
+    let dir =
+        std::env::temp_dir().join(format!("harmony-nonloopback-optin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let node = Orchestrator::start(Config {
+        mode: NodeMode::SwarmNode,
+        layers: Some((0, 4)),
+        total_layers: Some(4),
+        listen_addr: "0.0.0.0:0".into(),
+        data_dir: Some(dir.clone()),
+        allow_unauthenticated_cluster: true,
+        probe_environment: true,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("explicit --allow-unauthenticated-cluster must allow starting without cluster.secret");
+
+    assert_eq!(node.cluster_secret(), None);
+    assert!(!node.network().has_admission_control());
+    assert!(!dir.join("cluster.secret").exists());
+
+    node.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn non_loopback_rejects_public_default_cluster_secret_unless_opted_in() {
+    for public_secret in ["harmony-dev-cluster-secret", "dev-swarm-cluster-secret"] {
+        let err = Orchestrator::start(Config {
+            mode: NodeMode::SwarmNode,
+            layers: Some((0, 4)),
+            total_layers: Some(4),
+            listen_addr: "0.0.0.0:0".into(),
+            cluster_secret: Some(public_secret.into()),
+            probe_environment: false,
+            generate_tokens: 0,
+            ..Config::default()
+        })
+        .await
+        .err()
+        .expect("public default cluster secret must be rejected on non-loopback");
+        assert!(
+            err.to_string().contains("public default cluster secret"),
+            "unexpected error for {public_secret}: {err}"
+        );
+
+        let opt_in = Orchestrator::start(Config {
+            mode: NodeMode::SwarmNode,
+            layers: Some((0, 4)),
+            total_layers: Some(4),
+            listen_addr: "0.0.0.0:0".into(),
+            cluster_secret: Some(public_secret.into()),
+            allow_unauthenticated_cluster: true,
+            probe_environment: false,
+            generate_tokens: 0,
+            ..Config::default()
+        })
+        .await
+        .expect("--allow-unauthenticated-cluster opt-in must permit public default secret");
+        opt_in.shutdown().await;
+
+        let loopback = Orchestrator::start(Config {
+            mode: NodeMode::SwarmNode,
+            layers: Some((0, 4)),
+            total_layers: Some(4),
+            listen_addr: "127.0.0.1:0".into(),
+            cluster_secret: Some(public_secret.into()),
+            probe_environment: false,
+            generate_tokens: 0,
+            ..Config::default()
+        })
+        .await
+        .expect("loopback test harness may still use explicit dev secret");
+        loopback.shutdown().await;
+    }
+}

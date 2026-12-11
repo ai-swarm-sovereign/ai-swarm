@@ -435,7 +435,7 @@ See [`deploy/k8s`](deploy/k8s) and [`deploy/scripts/tune-host-network.sh`](deplo
 
 | Variable | CLI Flag Equivalent | Default | Description |
 | --- | --- | --- | --- |
-| `HARMONY_CLUSTER_SECRET` | `--cluster-secret` | `dev-swarm-cluster-secret` (Compose) / unset (CLI; wizard auto-generates `~/.harmony/cluster.secret`) | Shared secret deriving keyed BLAKE3 admission proofs on LAN discovery beacons and QUIC `PeerRegister` handshakes. **Override in production** (or mount via `HARMONY_CLUSTER_SECRET_FILE`). |
+| `HARMONY_CLUSTER_SECRET` | `--cluster-secret` | Required in `.env` (Compose) / unset (CLI; non-loopback auto-generates `~/.harmony/cluster.secret`) | Shared secret deriving keyed BLAKE3 admission proofs on LAN discovery beacons and QUIC `PeerRegister` handshakes. **Override in production** (or mount via `HARMONY_CLUSTER_SECRET_FILE`). |
 
 ### Optional (Runtime, Compose, SDK & MCP Variables)
 

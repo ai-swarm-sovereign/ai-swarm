@@ -81,6 +81,7 @@ pub struct Config {
     pub cluster_secret_was_placeholder: bool,
     pub cluster_secret_auto_generated: bool,
     pub cluster_secret_file: Option<PathBuf>,
+    pub allow_unauthenticated_cluster: bool,
     pub join_uri_parse_error: Option<String>,
     pub allowed_peers: Vec<String>,
     pub allowed_peers_file: Option<PathBuf>,
@@ -224,6 +225,7 @@ impl Default for Config {
             cluster_secret_was_placeholder: false,
             cluster_secret_auto_generated: false,
             cluster_secret_file: None,
+            allow_unauthenticated_cluster: false,
             join_uri_parse_error: None,
             allowed_peers: Vec::new(),
             allowed_peers_file: None,
@@ -460,6 +462,7 @@ impl From<CliArgs> for Config {
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
             }),
+            allow_unauthenticated_cluster: a.allow_unauthenticated_cluster,
             join_uri_parse_error,
             allowed_peers: a.allowed_peers,
             allowed_peers_file: a.allowed_peers_file.or_else(|| {

@@ -174,6 +174,7 @@ impl Orchestrator {
     /// Profile the machine, ingest knowledge, build the configured engine,
     /// and join the swarm.
     pub async fn start(mut config: Config) -> Result<Self> {
+        validate(&config)?;
         if config.probe_environment || config.data_dir.is_some() {
             if let Some(profile_path) = crate::onboarding::inherit_saved_profile(&mut config)? {
                 info!(
@@ -231,9 +232,37 @@ impl Orchestrator {
                 config.initial_credentials_reveal = true;
             }
         }
+        let listen_sock_addr = if let Ok(sock) = config.listen_addr.parse::<SocketAddr>() {
+            sock
+        } else {
+            resolve_addr(&config.listen_addr).await?
+        };
+        let is_non_loopback = !listen_sock_addr.ip().is_loopback();
+        let has_allowlist = !config.allowed_peers.is_empty() || config.allowed_peers_file.is_some();
+
+        if is_non_loopback
+            && !config.allow_unauthenticated_cluster
+            && config
+                .cluster_secret
+                .as_deref()
+                .is_some_and(scanner::is_public_default_cluster_secret)
+        {
+            bail!(
+                "Refusing to start on non-loopback address {} with a known public default cluster secret. Set a unique 256-bit secret (`openssl rand -hex 32`) via HARMONY_CLUSTER_SECRET / --cluster-secret / --cluster-secret-file, or pass --allow-unauthenticated-cluster for local-only testing.",
+                config.listen_addr
+            );
+        }
+
         let is_joining_node = !config.bootstrap_peers.is_empty() || !config.dns_seed.is_empty();
         if config.cluster_secret.is_none() && config.cluster_secret_file.is_none() {
-            if config.cluster_secret_was_placeholder {
+            if config.allow_unauthenticated_cluster {
+                if !has_allowlist {
+                    warn!(
+                        listen_addr = %config.listen_addr,
+                        "--allow-unauthenticated-cluster is active: binding cluster without a shared cluster_secret or peer allowlist"
+                    );
+                }
+            } else if config.cluster_secret_was_placeholder {
                 if is_joining_node {
                     bail!(
                         "Join rejected: placeholder HARMONY_CLUSTER_SECRET is not allowed when joining a swarm. Copy the Join URI or HARMONY_CLUSTER_SECRET from your seed node."
@@ -249,20 +278,37 @@ impl Orchestrator {
                     config.cluster_secret_auto_generated = true;
                     config.initial_credentials_reveal = true;
                 }
-            } else if config.probe_environment {
+            } else if config.probe_environment || (is_non_loopback && !has_allowlist) {
                 if is_joining_node {
-                    if let Some(saved) = scanner::load_cluster_secret_from_profile(&data_dir)? {
-                        config.cluster_secret = Some(saved);
+                    if config.probe_environment || config.data_dir.is_some() {
+                        if let Some(saved) = scanner::load_cluster_secret_from_profile(&data_dir)? {
+                            config.cluster_secret = Some(saved);
+                        } else if !has_allowlist {
+                            bail!(
+                                "Joining a swarm requires the seed node's 256-bit cluster secret. Pass --join swarm://<PEER_ID>@<HOST>:<PORT>?token=<KEY>, set HARMONY_CLUSTER_SECRET / --cluster-secret, or run 'harmony' and choose [2] Join an existing Swarm."
+                            );
+                        }
                     } else {
                         bail!(
-                            "Joining a swarm requires the seed node's 256-bit cluster secret. Pass --join swarm://<PEER_ID>@<HOST>:<PORT>?token=<KEY>, set HARMONY_CLUSTER_SECRET / --cluster-secret, or run 'harmony' and choose [2] Join an existing Swarm."
+                            "Joining a non-loopback swarm requires the seed node's 256-bit cluster secret. Pass --join swarm://<PEER_ID>@<HOST>:<PORT>?token=<KEY>, --cluster-secret, --allowed-peers, or --allow-unauthenticated-cluster."
                         );
                     }
-                } else {
-                    let state = scanner::load_or_create_cluster_secret_state(&data_dir)?;
-                    config.cluster_secret = Some(state.token);
-                    config.cluster_secret_auto_generated = state.created;
-                    config.initial_credentials_reveal |= !state.credentials_revealed;
+                } else if !has_allowlist {
+                    if config.probe_environment || config.data_dir.is_some() {
+                        let state = scanner::load_or_create_cluster_secret_state(&data_dir)?;
+                        info!(
+                            path = %data_dir.join(crate::cli::swarm_config::CLUSTER_SECRET_FILENAME).display(),
+                            created = state.created,
+                            "resolved 256-bit cluster admission secret"
+                        );
+                        config.cluster_secret = Some(state.token);
+                        config.cluster_secret_auto_generated = state.created;
+                        config.initial_credentials_reveal |= !state.credentials_revealed;
+                    } else {
+                        config.cluster_secret = Some(scanner::generate_cluster_secret()?);
+                        config.cluster_secret_auto_generated = true;
+                        config.initial_credentials_reveal = true;
+                    }
                 }
             }
         } else if config.probe_environment
@@ -271,7 +317,6 @@ impl Orchestrator {
         {
             config.initial_credentials_reveal = true;
         }
-        validate(&config)?;
         let (profile, pledge) = Self::detect_environment(&config).await;
         let embedder = rag::build_embedder(&config).await?;
         if config.tokenizer_path.is_none() {
@@ -481,8 +526,21 @@ impl Orchestrator {
             allowed_peers.extend(from_file);
         }
 
+        let listen_addr = resolve_addr(&config.listen_addr).await?;
+        if !listen_addr.ip().is_loopback()
+            && !config.allow_unauthenticated_cluster
+            && cluster_secret
+                .as_deref()
+                .is_some_and(scanner::is_public_default_cluster_secret)
+        {
+            bail!(
+                "Refusing to start on non-loopback address {} with a known public default cluster secret. Set a unique 256-bit secret (`openssl rand -hex 32`) via HARMONY_CLUSTER_SECRET / --cluster-secret / --cluster-secret-file, or pass --allow-unauthenticated-cluster for local-only testing.",
+                config.listen_addr
+            );
+        }
+
         let net_cfg = NetworkConfig {
-            listen_addr: resolve_addr(&config.listen_addr).await?,
+            listen_addr,
             transport: TransportConfig {
                 request_timeout,
                 connect_timeout: request_timeout.min(Duration::from_secs(3)),
