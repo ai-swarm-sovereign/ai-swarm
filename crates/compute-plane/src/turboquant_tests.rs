@@ -114,7 +114,8 @@ fn test_turboquant_unbiased_inner_product_attention_cosine_and_compression() {
 
     let scale = 1.0 / (dim as f32).sqrt();
     let exact_scores: Vec<f32> = keys.iter().map(|k| dot(&query, k) * scale).collect();
-    let approx_scores = asymmetric_attention_scores(&codec, &query, &batch, scale);
+    let approx_scores = asymmetric_attention_scores(&codec, &query, &batch, scale)
+        .expect("valid batch attention scores");
 
     // Unbiasedness: mean signed error across keys is near zero
     let mean_bias: f32 = exact_scores
@@ -143,7 +144,51 @@ fn test_turboquant_unbiased_inner_product_attention_cosine_and_compression() {
     );
 
     // Batch dequantize round-trip
-    let dequantized = dequantize_batch(&codec, &batch);
+    let dequantized = dequantize_batch(&codec, &batch).expect("valid batch dequantize");
     assert_eq!(dequantized.len(), num_keys);
     assert_eq!(dequantized[0].len(), dim);
+}
+
+#[test]
+fn test_dequantize_and_scoring_reject_malformed_wire_batches_without_rayon_panic() {
+    let codec = TurboQuantCodec::default();
+    let dim = 64usize;
+    let keys: Vec<Vec<f32>> = (0..64).map(|i| seeded_vec(i as u64, dim, 2.0)).collect();
+    let valid = quantize_batch(&codec, &keys);
+    let query = seeded_vec(999, dim, 1.0);
+
+    // 1. Truncated norms_f16 with count >= PARALLEL_ROW_THRESHOLD (64)
+    let mut bad_norms = valid.clone();
+    bad_norms.norms_f16.clear();
+    assert!(dequantize_batch(&codec, &bad_norms).is_err());
+    assert!(dequantize_contiguous(&codec, &bad_norms).is_err());
+    assert!(asymmetric_attention_scores(&codec, &query, &bad_norms, 1.0).is_err());
+
+    // 2. Truncated polar_data with count = 64
+    let mut bad_polar = valid.clone();
+    bad_polar.polar_data = Bytes::from_static(&[0u8; 8]);
+    assert!(dequantize_batch(&codec, &bad_polar).is_err());
+    assert!(asymmetric_attention_scores(&codec, &query, &bad_polar, 1.0).is_err());
+
+    // 3. Truncated qjl_data with count = 64
+    let mut bad_qjl = valid.clone();
+    bad_qjl.qjl_data = Bytes::from_static(&[0u8; 8]);
+    assert!(dequantize_batch(&codec, &bad_qjl).is_err());
+    assert!(asymmetric_attention_scores(&codec, &query, &bad_qjl, 1.0).is_err());
+
+    // 4. Forged count = u32::MAX overflow
+    let mut overflow_count = valid.clone();
+    overflow_count.count = u32::MAX;
+    assert!(dequantize_batch(&codec, &overflow_count).is_err());
+    assert!(dequantize_contiguous(&codec, &overflow_count).is_err());
+    assert!(asymmetric_attention_scores(&codec, &query, &overflow_count, 1.0).is_err());
+
+    // 5. Forged row byte stride mismatch
+    let mut bad_stride = valid.clone();
+    bad_stride.polar_row_bytes = 0;
+    assert!(dequantize_batch(&codec, &bad_stride).is_err());
+
+    // 6. Query dimension mismatch on asymmetric_attention_scores
+    let wrong_query = seeded_vec(1, 32, 1.0);
+    assert!(asymmetric_attention_scores(&codec, &wrong_query, &valid, 1.0).is_err());
 }

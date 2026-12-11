@@ -7,9 +7,16 @@ use super::math::{
     walsh_hadamard_unrotate,
 };
 use super::{TurboQuantPrecision, TURBOQUANT_POLAR_SEED, TURBOQUANT_QJL_SEED};
+use crate::{ProtocolError, Result};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{FRAC_PI_2, PI};
+
+/// Maximum supported unpadded vector dimensionality in a [`TurboQuantBatch`].
+pub const MAX_TURBOQUANT_DIM: usize = 16_384;
+
+/// Default upper bound on row count accepted in a single [`TurboQuantBatch`].
+pub const MAX_TURBOQUANT_BATCH_ROWS: usize = 1_048_576;
 
 /// Compact serialized representation of a single vector under TurboQuant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +82,121 @@ impl TurboQuantBatch {
     /// Whether the batch holds zero rows.
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// Validate all structural, dimension, stride, and buffer-length invariants
+    /// before indexing or dispatching to parallel kernels.
+    pub fn validate(&self, max_rows: usize, expected_dim: Option<usize>) -> Result<()> {
+        let count = self.count as usize;
+        if count > max_rows {
+            return Err(ProtocolError::Serialization(format!(
+                "TurboQuantBatch count {count} exceeds max_rows {max_rows}"
+            )));
+        }
+
+        let orig_dim = self.orig_dim as usize;
+        if orig_dim > MAX_TURBOQUANT_DIM {
+            return Err(ProtocolError::Serialization(format!(
+                "TurboQuantBatch orig_dim {orig_dim} exceeds max {MAX_TURBOQUANT_DIM}"
+            )));
+        }
+
+        if count == 0 {
+            if let Some(d) = expected_dim {
+                if orig_dim != 0 && orig_dim != d {
+                    return Err(ProtocolError::Serialization(format!(
+                        "TurboQuantBatch orig_dim {orig_dim} does not match expected {d}"
+                    )));
+                }
+            }
+            if !self.norms_f16.is_empty()
+                || !self.qjl_scales_u8.is_empty()
+                || !self.polar_data.is_empty()
+                || !self.qjl_data.is_empty()
+            {
+                return Err(ProtocolError::Serialization(
+                    "empty TurboQuantBatch (count == 0) must not carry non-empty buffers".into(),
+                ));
+            }
+            if orig_dim == 0 {
+                if self.polar_row_bytes != 0 || self.qjl_row_bytes != 0 {
+                    return Err(ProtocolError::Serialization(
+                        "TurboQuantBatch with orig_dim == 0 must have zero row byte strides".into(),
+                    ));
+                }
+            } else {
+                let (expected_p, expected_q) =
+                    TurboQuantCodec::new(self.precision).row_byte_sizes(orig_dim);
+                let zero_strides = self.polar_row_bytes == 0 && self.qjl_row_bytes == 0;
+                let matching_strides = usize::from(self.polar_row_bytes) == expected_p
+                    && usize::from(self.qjl_row_bytes) == expected_q;
+                if !zero_strides && !matching_strides {
+                    return Err(ProtocolError::Serialization(format!(
+                        "TurboQuantBatch row strides ({}, {}) invalid for orig_dim={orig_dim} (expected ({expected_p}, {expected_q}) or (0, 0))",
+                        self.polar_row_bytes, self.qjl_row_bytes
+                    )));
+                }
+            }
+            return Ok(());
+        }
+
+        if orig_dim == 0 {
+            return Err(ProtocolError::Serialization(
+                "non-empty TurboQuantBatch must have orig_dim > 0".into(),
+            ));
+        }
+        if let Some(d) = expected_dim {
+            if orig_dim != d {
+                return Err(ProtocolError::Serialization(format!(
+                    "TurboQuantBatch orig_dim {orig_dim} does not match expected {d}"
+                )));
+            }
+        }
+
+        let (expected_p, expected_q) =
+            TurboQuantCodec::new(self.precision).row_byte_sizes(orig_dim);
+        if usize::from(self.polar_row_bytes) != expected_p
+            || usize::from(self.qjl_row_bytes) != expected_q
+        {
+            return Err(ProtocolError::Serialization(format!(
+                "TurboQuantBatch row strides ({}, {}) do not match expected ({expected_p}, {expected_q}) for orig_dim={orig_dim} precision={:?}",
+                self.polar_row_bytes, self.qjl_row_bytes, self.precision
+            )));
+        }
+
+        let total_p_bytes = count.checked_mul(expected_p).ok_or_else(|| {
+            ProtocolError::Serialization("TurboQuantBatch polar byte size overflow".into())
+        })?;
+        let total_q_bytes = count.checked_mul(expected_q).ok_or_else(|| {
+            ProtocolError::Serialization("TurboQuantBatch qjl byte size overflow".into())
+        })?;
+
+        if self.norms_f16.len() != count {
+            return Err(ProtocolError::Serialization(format!(
+                "TurboQuantBatch norms_f16 length {} does not match count {count}",
+                self.norms_f16.len()
+            )));
+        }
+        if self.qjl_scales_u8.len() != count {
+            return Err(ProtocolError::Serialization(format!(
+                "TurboQuantBatch qjl_scales_u8 length {} does not match count {count}",
+                self.qjl_scales_u8.len()
+            )));
+        }
+        if self.polar_data.len() != total_p_bytes {
+            return Err(ProtocolError::Serialization(format!(
+                "TurboQuantBatch polar_data length {} does not match expected {total_p_bytes}",
+                self.polar_data.len()
+            )));
+        }
+        if self.qjl_data.len() != total_q_bytes {
+            return Err(ProtocolError::Serialization(format!(
+                "TurboQuantBatch qjl_data length {} does not match expected {total_q_bytes}",
+                self.qjl_data.len()
+            )));
+        }
+
+        Ok(())
     }
 }
 

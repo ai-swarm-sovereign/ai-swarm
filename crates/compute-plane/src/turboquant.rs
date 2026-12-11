@@ -7,7 +7,8 @@ pub use protocol::turboquant::{
     f16_bits_to_f32, f32_to_f16_bits, hadamard_int4_dequantize, hadamard_int4_quantize,
     padded_hadamard_dim, walsh_hadamard_rotate, walsh_hadamard_unrotate, KvQuantMode,
     PreparedTurboQuery, TurboQuantBatch, TurboQuantCodec, TurboQuantPrecision, TurboQuantVector,
-    HADAMARD_INT4_SEED, TURBOQUANT_POLAR_SEED, TURBOQUANT_QJL_SEED,
+    HADAMARD_INT4_SEED, MAX_TURBOQUANT_BATCH_ROWS, MAX_TURBOQUANT_DIM, TURBOQUANT_POLAR_SEED,
+    TURBOQUANT_QJL_SEED,
 };
 use rayon::prelude::*;
 
@@ -87,10 +88,16 @@ fn quantize_flat_rows(codec: &TurboQuantCodec, rows: &[&[f32]]) -> TurboQuantBat
 }
 
 /// Dequantize a [`TurboQuantBatch`] back into `[N, d]` `f32` vectors.
-pub fn dequantize_batch(codec: &TurboQuantCodec, batch: &TurboQuantBatch) -> Vec<Vec<f32>> {
+pub fn dequantize_batch(
+    codec: &TurboQuantCodec,
+    batch: &TurboQuantBatch,
+) -> candle_core::Result<Vec<Vec<f32>>> {
+    batch
+        .validate(MAX_TURBOQUANT_BATCH_ROWS, None)
+        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
     let count = batch.len();
     if count == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let orig_dim = batch.orig_dim as usize;
     let p_bytes = batch.polar_row_bytes as usize;
@@ -112,20 +119,27 @@ pub fn dequantize_batch(codec: &TurboQuantCodec, batch: &TurboQuantBatch) -> Vec
     };
 
     if count >= PARALLEL_ROW_THRESHOLD {
-        (0..count).into_par_iter().map(decode_row).collect()
+        Ok((0..count).into_par_iter().map(decode_row).collect())
     } else {
-        (0..count).map(decode_row).collect()
+        Ok((0..count).map(decode_row).collect())
     }
 }
 
 /// Dequantize a [`TurboQuantBatch`] into one contiguous `Vec<f32>` of shape `[count * orig_dim]`.
-pub fn dequantize_contiguous(codec: &TurboQuantCodec, batch: &TurboQuantBatch) -> Vec<f32> {
-    let rows = dequantize_batch(codec, batch);
-    let mut flat = Vec::with_capacity(rows.len() * (batch.orig_dim as usize));
+pub fn dequantize_contiguous(
+    codec: &TurboQuantCodec,
+    batch: &TurboQuantBatch,
+) -> candle_core::Result<Vec<f32>> {
+    let rows = dequantize_batch(codec, batch)?;
+    let cap = rows
+        .len()
+        .checked_mul(batch.orig_dim as usize)
+        .ok_or_else(|| candle_core::Error::Msg("dequantize_contiguous capacity overflow".into()))?;
+    let mut flat = Vec::with_capacity(cap);
     for r in rows {
         flat.extend_from_slice(&r);
     }
-    flat
+    Ok(flat)
 }
 
 /// Compute unbiased asymmetric inner product $\langle q, k \rangle$ for a single key sketch.
@@ -146,10 +160,13 @@ pub fn asymmetric_attention_scores(
     query: &[f32],
     batch: &TurboQuantBatch,
     scale: f32,
-) -> Vec<f32> {
+) -> candle_core::Result<Vec<f32>> {
+    batch
+        .validate(MAX_TURBOQUANT_BATCH_ROWS, Some(query.len()))
+        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
     let count = batch.len();
     if count == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let prepared = codec.prepare_query(query);
     let p_bytes = batch.polar_row_bytes as usize;
@@ -171,9 +188,9 @@ pub fn asymmetric_attention_scores(
     };
 
     if count >= PARALLEL_ROW_THRESHOLD {
-        (0..count).into_par_iter().map(score_row).collect()
+        Ok((0..count).into_par_iter().map(score_row).collect())
     } else {
-        (0..count).map(score_row).collect()
+        Ok((0..count).map(score_row).collect())
     }
 }
 
@@ -207,12 +224,14 @@ pub fn truncate_batch(batch: &mut TurboQuantBatch, keep_rows: usize) {
     batch.count = keep as u32;
     batch.norms_f16.truncate(keep);
     batch.qjl_scales_u8.truncate(keep);
-    batch.polar_data = batch
-        .polar_data
-        .slice(0..keep * (batch.polar_row_bytes as usize));
-    batch.qjl_data = batch
-        .qjl_data
-        .slice(0..keep * (batch.qjl_row_bytes as usize));
+    let polar_end = keep
+        .saturating_mul(batch.polar_row_bytes as usize)
+        .min(batch.polar_data.len());
+    let qjl_end = keep
+        .saturating_mul(batch.qjl_row_bytes as usize)
+        .min(batch.qjl_data.len());
+    batch.polar_data = batch.polar_data.slice(0..polar_end);
+    batch.qjl_data = batch.qjl_data.slice(0..qjl_end);
 }
 
 #[cfg(test)]

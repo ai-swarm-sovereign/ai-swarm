@@ -24,7 +24,10 @@ pub mod math;
 #[cfg(test)]
 mod tests;
 
-pub use codec::{PreparedTurboQuery, TurboQuantBatch, TurboQuantCodec, TurboQuantVector};
+pub use codec::{
+    PreparedTurboQuery, TurboQuantBatch, TurboQuantCodec, TurboQuantVector,
+    MAX_TURBOQUANT_BATCH_ROWS, MAX_TURBOQUANT_DIM,
+};
 pub use hadamard_int4::{hadamard_int4_dequantize, hadamard_int4_quantize};
 pub use math::{
     f16_bits_to_f32, f32_to_f16_bits, padded_hadamard_dim, walsh_hadamard_rotate,

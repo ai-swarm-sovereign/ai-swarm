@@ -72,8 +72,8 @@ fn tq_kv_to_tensors(
     device: &Device,
 ) -> CResult<(Tensor, Tensor)> {
     let seq_len = k_tq.len() / n_kv_heads.max(1);
-    let k_flat = dequantize_contiguous(codec, k_tq);
-    let v_flat = dequantize_contiguous(codec, v_tq);
+    let k_flat = dequantize_contiguous(codec, k_tq)?;
+    let v_flat = dequantize_contiguous(codec, v_tq)?;
     let k_t = Tensor::from_vec(k_flat, (1, seq_len, n_kv_heads, head_dim), device)?
         .transpose(1, 2)?
         .contiguous()?;
@@ -722,8 +722,55 @@ impl Inner {
                 snapshot.layer_range, range
             )));
         }
-        let use_tq = self.use_turboquant_kv();
+        if snapshot.layers.len() != range.layer_count() as usize {
+            return Err(engine_err(format!(
+                "snapshot layer count {} does not match loaded slice length {}",
+                snapshot.layers.len(),
+                range.layer_count()
+            )));
+        }
+        if snapshot.n_kv_heads as usize != self.cfg.n_kv_heads {
+            return Err(engine_err(format!(
+                "snapshot n_kv_heads {} does not match model n_kv_heads {}",
+                snapshot.n_kv_heads, self.cfg.n_kv_heads
+            )));
+        }
+        if snapshot.head_dim as usize != self.cfg.head_dim {
+            return Err(engine_err(format!(
+                "snapshot head_dim {} does not match model head_dim {}",
+                snapshot.head_dim, self.cfg.head_dim
+            )));
+        }
         let seq_len = snapshot.seq_len as usize;
+        if seq_len > self.cfg.max_positions {
+            return Err(engine_err(format!(
+                "snapshot seq_len {seq_len} exceeds context window {}",
+                self.cfg.max_positions
+            )));
+        }
+        let expected_rows = seq_len
+            .checked_mul(self.cfg.n_kv_heads)
+            .ok_or_else(|| engine_err("snapshot row count overflow"))?;
+        for (l_idx, (k_tq, v_tq)) in snapshot.layers.iter().enumerate() {
+            k_tq.validate(expected_rows, Some(self.cfg.head_dim))
+                .map_err(|e| {
+                    engine_err(format!("invalid snapshot key batch at layer {l_idx}: {e}"))
+                })?;
+            v_tq.validate(expected_rows, Some(self.cfg.head_dim))
+                .map_err(|e| {
+                    engine_err(format!(
+                        "invalid snapshot value batch at layer {l_idx}: {e}"
+                    ))
+                })?;
+            if k_tq.len() != expected_rows || v_tq.len() != expected_rows {
+                return Err(engine_err(format!(
+                    "snapshot layer {l_idx} row counts ({}, {}) do not match expected {expected_rows}",
+                    k_tq.len(),
+                    v_tq.len()
+                )));
+            }
+        }
+        let use_tq = self.use_turboquant_kv();
         let mut layers = Vec::with_capacity(snapshot.layers.len());
         for (l_idx, (k_tq, v_tq)) in snapshot.layers.into_iter().enumerate() {
             if use_tq {

@@ -99,3 +99,111 @@ fn kv_session_snapshot_slice_layers_extracts_subrange() {
     assert!(snap.slice_layers(2, 5).is_none());
     assert!(snap.slice_layers(3, 3).is_none());
 }
+
+#[test]
+fn turboquant_batch_validate_accepts_valid_and_rejects_malformed_wire_inputs() {
+    let make_valid = |count: u32, orig_dim: u16, precision: TurboQuantPrecision| {
+        let codec = TurboQuantCodec::new(precision);
+        let (p_bytes, q_bytes) = codec.row_byte_sizes(orig_dim as usize);
+        let n = count as usize;
+        TurboQuantBatch {
+            count,
+            orig_dim,
+            precision,
+            norms_f16: vec![f32_to_f16_bits(1.0); n],
+            qjl_scales_u8: vec![128; n],
+            polar_data: bytes::Bytes::from(vec![0u8; n * p_bytes]),
+            qjl_data: bytes::Bytes::from(vec![0u8; n * q_bytes]),
+            polar_row_bytes: p_bytes as u16,
+            qjl_row_bytes: q_bytes as u16,
+        }
+    };
+
+    // Valid non-empty batches (both precisions, power-of-two and non-power-of-two orig_dim).
+    let b35 = make_valid(64, 128, TurboQuantPrecision::Standard3p5Bit);
+    assert!(b35.validate(MAX_TURBOQUANT_BATCH_ROWS, Some(128)).is_ok());
+    let b25 = make_valid(8, 96, TurboQuantPrecision::Compact2p5Bit);
+    assert!(b25.validate(MAX_TURBOQUANT_BATCH_ROWS, Some(96)).is_ok());
+
+    // Valid empty batches: zero strides (quantize_contiguous) and preserved strides (truncate_batch).
+    let empty_zero = TurboQuantBatch {
+        count: 0,
+        orig_dim: 0,
+        precision: TurboQuantPrecision::Standard3p5Bit,
+        norms_f16: Vec::new(),
+        qjl_scales_u8: Vec::new(),
+        polar_data: bytes::Bytes::new(),
+        qjl_data: bytes::Bytes::new(),
+        polar_row_bytes: 0,
+        qjl_row_bytes: 0,
+    };
+    assert!(empty_zero.validate(1024, None).is_ok());
+    assert!(empty_zero.validate(1024, Some(128)).is_ok());
+
+    let mut empty_with_dim = empty_zero.clone();
+    empty_with_dim.orig_dim = 64;
+    assert!(empty_with_dim.validate(1024, Some(64)).is_ok());
+    assert!(empty_with_dim.validate(1024, Some(128)).is_err());
+
+    let empty_preserved_strides = make_valid(0, 64, TurboQuantPrecision::Standard3p5Bit);
+    assert!(empty_preserved_strides.validate(1024, Some(64)).is_ok());
+
+    // Empty batch carrying non-empty buffers must fail.
+    let mut empty_with_payload = empty_zero.clone();
+    empty_with_payload.norms_f16.push(1);
+    assert!(empty_with_payload.validate(1024, None).is_err());
+
+    // Empty batch with orig_dim == 0 and non-zero stride must fail.
+    let mut empty_bad_stride = empty_zero.clone();
+    empty_bad_stride.polar_row_bytes = 8;
+    assert!(empty_bad_stride.validate(1024, None).is_err());
+
+    // Truncated norms_f16.
+    let mut bad_norms = b35.clone();
+    bad_norms.norms_f16.pop();
+    assert!(bad_norms.validate(MAX_TURBOQUANT_BATCH_ROWS, None).is_err());
+
+    // Truncated qjl_scales_u8.
+    let mut bad_scales = b35.clone();
+    bad_scales.qjl_scales_u8.pop();
+    assert!(bad_scales
+        .validate(MAX_TURBOQUANT_BATCH_ROWS, None)
+        .is_err());
+
+    // Truncated polar_data.
+    let mut bad_polar = b35.clone();
+    bad_polar.polar_data = bytes::Bytes::from_static(&[0u8; 4]);
+    assert!(bad_polar.validate(MAX_TURBOQUANT_BATCH_ROWS, None).is_err());
+
+    // Truncated qjl_data.
+    let mut bad_qjl = b35.clone();
+    bad_qjl.qjl_data = bytes::Bytes::from_static(&[0u8; 4]);
+    assert!(bad_qjl.validate(MAX_TURBOQUANT_BATCH_ROWS, None).is_err());
+
+    // Count overflow / exceeds max_rows.
+    let mut huge_count = b35.clone();
+    huge_count.count = u32::MAX;
+    assert!(huge_count
+        .validate(MAX_TURBOQUANT_BATCH_ROWS, None)
+        .is_err());
+    assert!(huge_count.validate(usize::MAX, None).is_err());
+    assert!(b35.validate(63, None).is_err());
+
+    // orig_dim == 0 when count > 0, or > MAX_TURBOQUANT_DIM, or expected_dim mismatch.
+    let mut zero_dim = b35.clone();
+    zero_dim.orig_dim = 0;
+    assert!(zero_dim.validate(MAX_TURBOQUANT_BATCH_ROWS, None).is_err());
+
+    let mut huge_dim = b35.clone();
+    huge_dim.orig_dim = (MAX_TURBOQUANT_DIM as u16) + 1;
+    assert!(huge_dim.validate(MAX_TURBOQUANT_BATCH_ROWS, None).is_err());
+
+    assert!(b35.validate(MAX_TURBOQUANT_BATCH_ROWS, Some(64)).is_err());
+
+    // Stride mismatch.
+    let mut bad_stride = b35.clone();
+    bad_stride.polar_row_bytes += 1;
+    assert!(bad_stride
+        .validate(MAX_TURBOQUANT_BATCH_ROWS, None)
+        .is_err());
+}

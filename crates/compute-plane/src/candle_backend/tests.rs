@@ -830,3 +830,51 @@ async fn narrow_layer_slice_preserves_retained_session_kv_and_splits_cleanly() {
     assert_eq!(donor.cached_tokens(S), 5);
     assert_eq!(joiner.cached_tokens(S), 5);
 }
+
+#[tokio::test]
+async fn import_kv_snapshot_rejects_malformed_turboquant_batch_without_panic() {
+    let cfg = tiny();
+    let mut src = CandleSliceBackend::from_tiny_config(cfg.clone(), 31)
+        .unwrap()
+        .with_kv_quant_mode(protocol::KvQuantMode::TurboQuant);
+    src.load_layer_slice(0, 4).await.unwrap();
+    src.forward_activations(ids(&[1, 2, 3, 4], 0), S)
+        .await
+        .unwrap();
+    let valid_snap = src.export_kv_snapshot(S).await.unwrap().unwrap();
+
+    for mode in [
+        protocol::KvQuantMode::TurboQuant,
+        protocol::KvQuantMode::Fp16,
+    ] {
+        let mut dst = CandleSliceBackend::from_tiny_config(cfg.clone(), 31)
+            .unwrap()
+            .with_kv_quant_mode(mode);
+        dst.load_layer_slice(0, 4).await.unwrap();
+
+        // 1. Crafted batch with count=64 and empty buffers (would panic rayon without validation)
+        let mut crafted_empty = valid_snap.clone();
+        crafted_empty.layers[0].0.count = 64;
+        crafted_empty.layers[0].0.norms_f16.clear();
+        crafted_empty.layers[0].0.polar_data = bytes::Bytes::new();
+        assert!(dst.import_kv_snapshot(S, crafted_empty).await.is_err());
+
+        // 2. Truncated polar_data in values_tq
+        let mut truncated_val = valid_snap.clone();
+        truncated_val.layers[0].1.polar_data = bytes::Bytes::from_static(&[0u8; 2]);
+        assert!(dst.import_kv_snapshot(S, truncated_val).await.is_err());
+
+        // 3. Mismatched layer count for slice
+        let mut missing_layer = valid_snap.clone();
+        missing_layer.layers.pop();
+        assert!(dst.import_kv_snapshot(S, missing_layer).await.is_err());
+
+        // 4. Mismatched head_dim
+        let mut bad_dim = valid_snap.clone();
+        bad_dim.head_dim = 999;
+        assert!(dst.import_kv_snapshot(S, bad_dim).await.is_err());
+
+        // Nothing malformed was committed to the session cache.
+        assert_eq!(dst.cached_tokens(S), 0);
+    }
+}
