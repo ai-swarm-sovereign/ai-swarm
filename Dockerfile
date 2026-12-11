@@ -3,6 +3,7 @@
 FROM rust:1.100-bookworm AS builder
 
 ARG FEATURES=""
+ARG TARGETARCH
 WORKDIR /src
 
 # Pre-copy manifests to maximize Docker layer caching for dependency builds.
@@ -17,8 +18,8 @@ COPY crates/harmony-node/Cargo.toml crates/harmony-node/Cargo.toml
 
 # Copy full source and build release binary using persistent BuildKit caches.
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target \
     set -eux; \
     if [ -n "$FEATURES" ]; then \
       cargo build --release --locked --bin harmony --features "$FEATURES"; \
