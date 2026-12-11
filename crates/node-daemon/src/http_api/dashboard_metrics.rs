@@ -7,14 +7,15 @@ use super::{
 };
 use crate::cli::launch::build_http_base_url_with_tls;
 use crate::orchestrator::scanner::{load_credentials_revealed, mask_secret_last4};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use control_plane::registry::PeerInfo;
 use control_plane::PeerHealthState;
 use protocol::{ExecutionMode, KvMemoryStats, KvQuantMode, PeerCapability};
 use serde_json::{json, Value};
+use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 
 pub(super) async fn root() -> Response {
@@ -59,8 +60,13 @@ pub(super) async fn readyz(State(state): State<HttpApiState>) -> Response {
         .into_response()
 }
 
-pub(super) async fn models(State(state): State<HttpApiState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
+pub(super) async fn models(
+    State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
         return *resp;
     }
     let data: Vec<Value> = available_model_ids(&state)
@@ -253,6 +259,7 @@ fn effective_cluster_kv(
 
 pub(super) async fn status(
     State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Response {
@@ -260,7 +267,8 @@ pub(super) async fn status(
     if should_serve_dashboard(&headers, format.as_deref()) {
         return dashboard().await.into_response();
     }
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
         return *resp;
     }
 
@@ -585,6 +593,7 @@ fn prometheus_escape(value: &str) -> String {
 
 pub(super) async fn metrics(
     State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     uri: axum::http::Uri,
     headers: HeaderMap,
 ) -> Response {
@@ -592,7 +601,8 @@ pub(super) async fn metrics(
     if should_serve_dashboard(&headers, format.as_deref()) {
         return dashboard().await.into_response();
     }
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
         return *resp;
     }
 

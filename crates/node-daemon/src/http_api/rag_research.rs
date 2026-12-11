@@ -14,11 +14,11 @@ use crate::rlm_dispatch::{
 use crate::rlm_planner::{PlannerInput, PlannerLimits};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use compute_plane::SwarmTokenizer;
 use knowledge_plane::{
     merge_top_k, prune_and_order_u_curve, swarm_hasher, ChunkReranker, EmbeddingProvider,
@@ -29,6 +29,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -428,10 +429,12 @@ pub(crate) async fn build_rag_prompt_plan(
 
 pub(super) async fn rag_query(
     State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(req): Json<RagHttpQueryRequest>,
 ) -> Response {
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, true).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, true).await {
         return *resp;
     }
     let queue_tier = resolve_caller_queue_tier(&state, &headers);
@@ -618,10 +621,12 @@ fn format_deep_research_json(
 
 pub(super) async fn deep_research_endpoint(
     State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(req): Json<DeepResearchHttpRequest>,
 ) -> Response {
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, true).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, true).await {
         return *resp;
     }
     let queue_tier = resolve_caller_queue_tier(&state, &headers);

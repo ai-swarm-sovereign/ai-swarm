@@ -945,3 +945,46 @@ fn http_tls_and_remote_reveal_flags_require_paired_pem_paths() {
         Some(std::path::Path::new("/etc/harmony/tls.key"))
     );
 }
+
+#[test]
+fn trusted_proxies_and_cors_allow_origins_parse_from_cli_and_env() {
+    let _env = EnvGuard::acquire();
+    let defaults: Config = parse(&["serve"]).unwrap().into();
+    assert!(defaults.trusted_proxies.is_empty());
+    assert!(defaults.cors_allow_origins.is_empty());
+
+    let from_cli: Config = parse(&[
+        "serve",
+        "--trusted-proxies",
+        "127.0.0.1/32,10.0.0.0/8",
+        "--cors-allow-origins",
+        "https://console.example.com,http://localhost:3000",
+    ])
+    .unwrap()
+    .into();
+    assert_eq!(
+        from_cli.trusted_proxies,
+        vec!["127.0.0.1/32".to_string(), "10.0.0.0/8".to_string()]
+    );
+    assert_eq!(
+        from_cli.cors_allow_origins,
+        vec![
+            "https://console.example.com".to_string(),
+            "http://localhost:3000".to_string()
+        ]
+    );
+
+    std::env::set_var("HARMONY_TRUSTED_PROXIES", "192.168.1.0/24, ::1");
+    std::env::set_var("HARMONY_CORS_ORIGINS", "https://ui.example.com");
+    let from_env: Config = parse(&["serve"]).unwrap().into();
+    std::env::remove_var("HARMONY_TRUSTED_PROXIES");
+    std::env::remove_var("HARMONY_CORS_ORIGINS");
+    assert_eq!(
+        from_env.trusted_proxies,
+        vec!["192.168.1.0/24".to_string(), "::1".to_string()]
+    );
+    assert_eq!(
+        from_env.cors_allow_origins,
+        vec!["https://ui.example.com".to_string()]
+    );
+}

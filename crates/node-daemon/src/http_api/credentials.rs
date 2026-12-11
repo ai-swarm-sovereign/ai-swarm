@@ -74,12 +74,11 @@ pub(super) async fn post_credentials_reveal(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) =
-        enforce_credential_transport_security(&state, connect_info.map(|Extension(c)| c.0))
-    {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = enforce_credential_transport_security(&state, peer_addr) {
         return no_store(*resp);
     }
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
         return no_store(*resp);
     }
     if !state.pending_ui_reveal.load(Ordering::SeqCst) {
@@ -125,9 +124,11 @@ pub(super) async fn post_credentials_reveal(
 /// clears `pending_ui_reveal` permanently for the current token.
 pub(super) async fn post_credentials_ack(
     State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
         return no_store(*resp);
     }
     state.pending_ui_reveal.store(false, Ordering::SeqCst);
@@ -282,9 +283,8 @@ pub(super) async fn post_token_rotate(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) =
-        enforce_credential_transport_security(&state, connect_info.map(|Extension(c)| c.0))
-    {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = enforce_credential_transport_security(&state, peer_addr) {
         return no_store(*resp);
     }
     if !state.has_api_key() {
@@ -295,7 +295,7 @@ pub(super) async fn post_token_rotate(
             Some("api_auth_disabled"),
         ));
     }
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
         return no_store(*resp);
     }
     if let Err(resp) = validate_token_rotate_csrf(&headers, &state.http_listen_addr) {

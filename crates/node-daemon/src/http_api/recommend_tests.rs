@@ -31,6 +31,7 @@ async fn test_get_recommend_parses_query_and_rejects_unknown_params() {
 
     let bad_workload = get_swarm_recommend(
         State(state.clone()),
+        None,
         "/v1/swarm/recommend?workload=unknown"
             .parse::<Uri>()
             .unwrap(),
@@ -41,6 +42,7 @@ async fn test_get_recommend_parses_query_and_rejects_unknown_params() {
 
     let bad_preset = get_swarm_recommend(
         State(state.clone()),
+        None,
         "/v1/swarm/recommend?workload=coding&preset=turbo"
             .parse::<Uri>()
             .unwrap(),
@@ -51,6 +53,7 @@ async fn test_get_recommend_parses_query_and_rejects_unknown_params() {
 
     let ok = get_swarm_recommend(
         State(state),
+        None,
         "/v1/swarm/recommend?workload=security&preset=dedicated"
             .parse::<Uri>()
             .unwrap(),
@@ -80,6 +83,7 @@ async fn test_post_profile_validates_bounds_and_enforces_auth() {
 
     let unauth = get_swarm_recommend(
         State(state.clone()),
+        None,
         "/v1/swarm/recommend".parse::<Uri>().unwrap(),
         HeaderMap::new(),
     )
@@ -94,6 +98,7 @@ async fn test_post_profile_validates_bounds_and_enforces_auth() {
 
     let bad_ram = post_swarm_profile(
         State(state.clone()),
+        None,
         headers.clone(),
         Bytes::from(
             serde_json::to_vec(&serde_json::json!({
@@ -115,6 +120,7 @@ async fn test_post_profile_validates_bounds_and_enforces_auth() {
 
     let bad_rag = post_swarm_profile(
         State(state.clone()),
+        None,
         headers.clone(),
         Bytes::from(
             serde_json::to_vec(&serde_json::json!({
@@ -136,6 +142,7 @@ async fn test_post_profile_validates_bounds_and_enforces_auth() {
 
     let ok = post_swarm_profile(
         State(state.clone()),
+        None,
         headers.clone(),
         Bytes::from(
             serde_json::to_vec(&serde_json::json!({
@@ -186,6 +193,7 @@ async fn test_post_profile_wires_model_total_layers_and_weight_into_customized_c
 
     let single_fit = post_swarm_profile(
         State(state.clone()),
+        None,
         HeaderMap::new(),
         Bytes::from(
             serde_json::to_vec(&serde_json::json!({
@@ -216,6 +224,7 @@ async fn test_post_profile_wires_model_total_layers_and_weight_into_customized_c
 
     let split_fit = post_swarm_profile(
         State(state),
+        None,
         HeaderMap::new(),
         Bytes::from(
             serde_json::to_vec(&serde_json::json!({

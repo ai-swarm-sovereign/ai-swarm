@@ -6,6 +6,7 @@ mod a2a;
 mod auth;
 mod cache;
 mod chat;
+mod cors;
 mod credentials;
 mod dashboard_metrics;
 mod rag_documents;
@@ -16,6 +17,8 @@ mod tls;
 mod tools_json;
 mod web_assets;
 
+pub use auth::{parse_trusted_proxies, IpCidr};
+pub use cors::{parse_cors_origin, parse_cors_origins, ParsedOrigin};
 pub use tls::HttpTlsConfig;
 
 #[cfg(test)]
@@ -45,7 +48,7 @@ pub(crate) use rag_research::{
 };
 use rag_research::{deep_research_endpoint, rag_query};
 use scheduler::{ContributorPriorityScheduler, QueueTier};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -71,7 +74,10 @@ pub struct HttpApiState {
     cluster_secret: Arc<std::sync::RwLock<Option<String>>>,
     pending_ui_reveal: Arc<AtomicBool>,
     rate_limit_rpm: Option<u32>,
-    rate_limiter: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    rate_limiter: Arc<Mutex<auth::SlidingWindowRateLimiter>>,
+    failed_auth_limiter: Arc<Mutex<auth::SlidingWindowRateLimiter>>,
+    pub(super) trusted_proxies: Vec<IpCidr>,
+    pub(super) cors_allow_origins: Vec<ParsedOrigin>,
     prefix_sessions: Arc<Mutex<PrefixSessionCache>>,
     throughput: Arc<Mutex<ThroughputWindow>>,
     requests_total: Arc<AtomicU64>,
@@ -235,7 +241,16 @@ impl HttpApiState {
             cluster_secret: Arc::new(std::sync::RwLock::new(None)),
             pending_ui_reveal: Arc::new(AtomicBool::new(false)),
             rate_limit_rpm,
-            rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+            rate_limiter: Arc::new(Mutex::new(auth::SlidingWindowRateLimiter::new(
+                auth::MAX_RATE_LIMIT_BUCKETS,
+                auth::RATE_LIMIT_WINDOW,
+            ))),
+            failed_auth_limiter: Arc::new(Mutex::new(auth::SlidingWindowRateLimiter::new(
+                auth::MAX_RATE_LIMIT_BUCKETS,
+                auth::RATE_LIMIT_WINDOW,
+            ))),
+            trusted_proxies: Vec::new(),
+            cors_allow_origins: Vec::new(),
             prefix_sessions: Arc::new(Mutex::new(PrefixSessionCache::new(128))),
             throughput: Arc::new(Mutex::new(ThroughputWindow::default())),
             requests_total: Arc::new(AtomicU64::new(0)),
@@ -302,6 +317,18 @@ impl HttpApiState {
     ) -> Self {
         self.http_tls_enabled = http_tls_enabled;
         self.allow_remote_credential_reveal = allow_remote_credential_reveal;
+        self
+    }
+
+    /// Configure trusted reverse-proxy CIDR ranges allowed to supply `X-Forwarded-For` / `X-Real-IP`.
+    pub fn with_trusted_proxies(mut self, proxies: Vec<IpCidr>) -> Self {
+        self.trusted_proxies = proxies;
+        self
+    }
+
+    /// Configure explicit CORS origin allowlist (`Vec::new()` denies cross-origin browser access).
+    pub fn with_cors_allow_origins(mut self, origins: Vec<ParsedOrigin>) -> Self {
+        self.cors_allow_origins = origins;
         self
     }
 
@@ -622,7 +649,11 @@ fn build_http_router(state: HttpApiState) -> Router {
         .route("/v1/a2a/tasks", post(a2a::create_a2a_task))
         .route("/v1/a2a/tasks/{id}", get(a2a::get_a2a_task))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
-        .with_state(state)
+        .with_state(state.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            cors::cors_middleware,
+        ))
 }
 
 async fn serve_http_listener(

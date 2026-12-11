@@ -4,10 +4,10 @@
 use super::auth::{authorize_and_rate_limit, error_response};
 use super::{unix_now, HttpApiState};
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use knowledge_plane::{
     compress_payload_zstd, compute_normalized_blake3, hrw_select_owners, normalize_document_text,
 };
@@ -18,6 +18,7 @@ use protocol::{
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::task::JoinSet;
 
@@ -332,10 +333,12 @@ async fn invalidate_response_caches(state: &HttpApiState) {
 
 pub(super) async fn post_rag_document(
     State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, true).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, true).await {
         return *resp;
     }
     let parsed = match parse_document_request(&headers, &body) {
@@ -442,10 +445,12 @@ pub(super) async fn post_rag_document(
 
 pub(super) async fn get_rag_documents(
     State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
         return *resp;
     }
     let tag_filter = parse_query_param(&uri, "tag");
@@ -517,10 +522,12 @@ pub(super) async fn get_rag_documents(
 pub(super) async fn delete_rag_document(
     State(state): State<HttpApiState>,
     Path(id): Path<String>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, true).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, true).await {
         return *resp;
     }
     let tag = parse_query_param(&uri, "tag");

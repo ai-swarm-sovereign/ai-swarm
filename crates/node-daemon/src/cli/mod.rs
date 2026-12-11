@@ -574,6 +574,16 @@ pub struct CliArgs {
     )]
     pub rate_limit_rpm: Option<u32>,
 
+    /// Comma-separated CIDR ranges (or single IPs) of reverse proxies trusted to
+    /// supply `X-Forwarded-For` / `X-Real-IP` client IP headers (also `HARMONY_TRUSTED_PROXIES`).
+    #[arg(long, value_delimiter = ',', value_name = "CIDR", global = true)]
+    pub trusted_proxies: Vec<String>,
+
+    /// Comma-separated allowlist of browser `Origin` URLs permitted for cross-origin
+    /// CORS requests (default: empty, denying cross-origin browser access; also `HARMONY_CORS_ORIGINS`).
+    #[arg(long, value_delimiter = ',', value_name = "ORIGIN", global = true)]
+    pub cors_allow_origins: Vec<String>,
+
     /// Optional JSONL path for persisting signed `WorkReceipt` audit records.
     #[arg(long, value_name = "FILE", global = true)]
     pub audit_log_path: Option<PathBuf>,

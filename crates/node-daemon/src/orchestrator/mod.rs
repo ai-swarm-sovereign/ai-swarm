@@ -165,6 +165,10 @@ fn validate(config: &Config) -> Result<()> {
     if config.http_tls_cert.is_some() != config.http_tls_key.is_some() {
         bail!("--http-tls-cert and --http-tls-key must both be provided together");
     }
+    let _ = crate::http_api::parse_trusted_proxies(&config.trusted_proxies)
+        .map_err(|e| anyhow::anyhow!("invalid --trusted-proxies entry: {e}"))?;
+    let _ = crate::http_api::parse_cors_origins(&config.cors_allow_origins)
+        .map_err(|e| anyhow::anyhow!("invalid --cors-allow-origins entry: {e}"))?;
     if config.query.is_some() && !config.mode.drives_queries() {
         bail!("--query needs --mode client or --mode hybrid; a swarm-node never drives queries");
     }
@@ -963,6 +967,14 @@ impl Orchestrator {
         .with_http_security(
             self.http_tls_enabled,
             self.config.allow_remote_credential_reveal,
+        )
+        .with_trusted_proxies(
+            crate::http_api::parse_trusted_proxies(&self.config.trusted_proxies)
+                .unwrap_or_default(),
+        )
+        .with_cors_allow_origins(
+            crate::http_api::parse_cors_origins(&self.config.cors_allow_origins)
+                .unwrap_or_default(),
         )
         .with_shared_draft_counter(self.next_draft_id.clone())
     }

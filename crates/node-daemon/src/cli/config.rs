@@ -76,6 +76,10 @@ pub struct Config {
     pub rotate_all_secrets: bool,
     pub export_credentials: Option<PathBuf>,
     pub rate_limit_rpm: Option<u32>,
+    /// CIDR ranges (or single IPs) of reverse proxies trusted for `X-Forwarded-For` / `X-Real-IP`.
+    pub trusted_proxies: Vec<String>,
+    /// Allowed browser `Origin` URLs for CORS (`Vec::new()` denies cross-origin browser reads).
+    pub cors_allow_origins: Vec<String>,
     pub audit_log_path: Option<PathBuf>,
     pub cluster_secret: Option<String>,
     pub cluster_secret_was_placeholder: bool,
@@ -226,6 +230,8 @@ impl Default for Config {
             rotate_all_secrets: false,
             export_credentials: None,
             rate_limit_rpm: None,
+            trusted_proxies: Vec::new(),
+            cors_allow_origins: Vec::new(),
             audit_log_path: None,
             cluster_secret: None,
             cluster_secret_was_placeholder: false,
@@ -460,6 +466,34 @@ impl From<CliArgs> for Config {
             rotate_all_secrets: a.rotate_all_secrets,
             export_credentials: a.export_credentials,
             rate_limit_rpm: a.rate_limit_rpm,
+            trusted_proxies: if !a.trusted_proxies.is_empty() {
+                a.trusted_proxies
+            } else {
+                std::env::var("HARMONY_TRUSTED_PROXIES")
+                    .ok()
+                    .map(|raw| {
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
+            cors_allow_origins: if !a.cors_allow_origins.is_empty() {
+                a.cors_allow_origins
+            } else {
+                std::env::var("HARMONY_CORS_ORIGINS")
+                    .ok()
+                    .map(|raw| {
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
             audit_log_path: a.audit_log_path,
             cluster_secret,
             cluster_secret_was_placeholder,

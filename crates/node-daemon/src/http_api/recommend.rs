@@ -11,11 +11,12 @@ use crate::orchestrator::scanner::{
     ResourcePreset, SetupRecommendation, SwarmScanner,
 };
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Query parameters for `GET /v1/swarm/recommend`.
@@ -150,10 +151,12 @@ fn apply_saved_profile_overrides(
 /// Handle `GET /v1/swarm/recommend?workload=...&preset=...`.
 pub(super) async fn get_swarm_recommend(
     State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
         return *resp;
     }
     let query = RecommendQuery::from_uri(&uri);
@@ -247,10 +250,12 @@ pub(super) async fn get_swarm_recommend(
 /// Handle `POST /v1/swarm/profile` validating and persisting `node-profile.json`.
 pub(super) async fn post_swarm_profile(
     State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
         return *resp;
     }
     let req: SaveProfileRequest = match serde_json::from_slice(&body) {

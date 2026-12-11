@@ -31,7 +31,7 @@ async fn test_singleflight_coalesces_10_concurrent_identical_sse_and_json_reques
                 tool_choice: None,
                 response_format: None,
             };
-            let resp = chat_completions(State(state), HeaderMap::new(), Json(req)).await;
+            let resp = chat_completions(State(state), None, HeaderMap::new(), Json(req)).await;
             assert_eq!(resp.status(), StatusCode::OK);
             let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
             (stream, String::from_utf8_lossy(&bytes).into_owned())
@@ -110,7 +110,13 @@ async fn test_exact_lru_and_turboquant_semantic_cache_hit_thresholds() {
         tool_choice: None,
         response_format: None,
     };
-    let resp1 = chat_completions(State(state_default.clone()), HeaderMap::new(), Json(req1)).await;
+    let resp1 = chat_completions(
+        State(state_default.clone()),
+        None,
+        HeaderMap::new(),
+        Json(req1),
+    )
+    .await;
     assert_eq!(resp1.status(), StatusCode::OK);
     let json1: Value =
         serde_json::from_slice(&to_bytes(resp1.into_body(), usize::MAX).await.unwrap()).unwrap();
@@ -133,6 +139,7 @@ async fn test_exact_lru_and_turboquant_semantic_cache_hit_thresholds() {
     };
     let resp1_repeat = chat_completions(
         State(state_default.clone()),
+        None,
         HeaderMap::new(),
         Json(req1_repeat),
     )
@@ -163,6 +170,7 @@ async fn test_exact_lru_and_turboquant_semantic_cache_hit_thresholds() {
     };
     let resp_off = chat_completions(
         State(state_default.clone()),
+        None,
         HeaderMap::new(),
         Json(req_paraphrase_off),
     )
@@ -197,8 +205,13 @@ async fn test_exact_lru_and_turboquant_semantic_cache_hit_thresholds() {
         tool_choice: None,
         response_format: None,
     };
-    let resp_seed =
-        chat_completions(State(state_sem.clone()), HeaderMap::new(), Json(req_seed)).await;
+    let resp_seed = chat_completions(
+        State(state_sem.clone()),
+        None,
+        HeaderMap::new(),
+        Json(req_seed),
+    )
+    .await;
     assert_eq!(resp_seed.status(), StatusCode::OK);
     assert_eq!(forwards_sem.load(Ordering::SeqCst), 1);
 
@@ -217,6 +230,7 @@ async fn test_exact_lru_and_turboquant_semantic_cache_hit_thresholds() {
     };
     let resp_sem = chat_completions(
         State(state_sem.clone()),
+        None,
         HeaderMap::new(),
         Json(req_paraphrase_on),
     )

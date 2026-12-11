@@ -20,16 +20,17 @@ use super::tools_json::{
 use super::{available_model_ids, completion_id, session_seed, unix_now, HttpApiState};
 use crate::client::GenerationTarget;
 use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use compute_plane::{ChatPromptFormat, GrammarConstrainedDrafter, SwarmTokenizer};
 use protocol::{DraftGenerator, KvMemoryStats, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -134,10 +135,12 @@ pub(crate) fn parse_model_adapter_spec(spec: &str) -> (&str, Option<&str>) {
 
 pub(super) async fn chat_completions(
     State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, true).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, true).await {
         return *resp;
     }
     let queue_tier = resolve_caller_queue_tier(&state, &headers);

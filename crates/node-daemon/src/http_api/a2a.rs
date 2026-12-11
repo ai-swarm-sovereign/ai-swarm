@@ -7,15 +7,16 @@ use super::rag_research::run_research_for_a2a;
 use super::scheduler::QueueTier;
 use super::{session_seed, unix_now, HttpApiState};
 use crate::rlm_dispatch::ResearchStreamEvent;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -401,10 +402,12 @@ pub(super) async fn get_agent_card(
 
 pub(super) async fn create_a2a_task(
     State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(req): Json<A2aCreateTaskRequest>,
 ) -> Response {
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, true).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, true).await {
         return *resp;
     }
     let queue_tier = resolve_caller_queue_tier(&state, &headers);
@@ -503,10 +506,12 @@ pub(super) async fn create_a2a_task(
 pub(super) async fn get_a2a_task(
     State(state): State<HttpApiState>,
     Path(id): Path<String>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
+    let peer_addr = connect_info.map(|Extension(c)| c.0);
+    if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
         return *resp;
     }
     let Some(entry) = state.a2a_tasks.get(&id).await else {

@@ -310,6 +310,7 @@ async fn status_negotiates_json_and_html() {
 
     let json_resp = status(
         State(state.clone()),
+        None,
         "/v1/swarm/status".parse().unwrap(),
         accepts("application/json"),
     )
@@ -327,6 +328,7 @@ async fn status_negotiates_json_and_html() {
 
     let html_resp = status(
         State(state.clone()),
+        None,
         "/v1/swarm/status".parse().unwrap(),
         accepts("text/html"),
     )
@@ -350,6 +352,7 @@ async fn metrics_negotiates_prometheus_and_html() {
 
     let text_resp = metrics(
         State(state.clone()),
+        None,
         "/metrics".parse().unwrap(),
         accepts("text/plain"),
     )
@@ -366,6 +369,7 @@ async fn metrics_negotiates_prometheus_and_html() {
 
     let html_resp = metrics(
         State(state.clone()),
+        None,
         "/metrics".parse().unwrap(),
         accepts("text/html"),
     )
@@ -399,7 +403,7 @@ async fn chat_completion_increments_request_and_verified_token_counters() {
         response_format: None,
     };
 
-    let resp = chat_completions(State(state.clone()), HeaderMap::new(), Json(req)).await;
+    let resp = chat_completions(State(state.clone()), None, HeaderMap::new(), Json(req)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(state.requests_total.load(Ordering::Relaxed), 1);
 
@@ -412,6 +416,7 @@ async fn chat_completion_increments_request_and_verified_token_counters() {
 
     let metrics_resp = metrics(
         State(state.clone()),
+        None,
         "/metrics".parse().unwrap(),
         accepts("text/plain"),
     )
@@ -466,7 +471,7 @@ async fn models_and_chat_completions_merge_peer_advertised_models() {
         )
         .unwrap();
 
-    let models_resp = models(State(state.clone()), HeaderMap::new()).await;
+    let models_resp = models(State(state.clone()), None, HeaderMap::new()).await;
     assert_eq!(models_resp.status(), StatusCode::OK);
     let models_json = response_json(models_resp).await;
     let ids: Vec<&str> = models_json["data"]
@@ -480,6 +485,7 @@ async fn models_and_chat_completions_merge_peer_advertised_models() {
 
     let status_resp = status(
         State(state.clone()),
+        None,
         "/v1/swarm/status".parse().unwrap(),
         accepts("application/json"),
     )
@@ -496,6 +502,7 @@ async fn models_and_chat_completions_merge_peer_advertised_models() {
 
     let metrics_resp = metrics(
         State(state.clone()),
+        None,
         "/metrics".parse().unwrap(),
         accepts("text/plain"),
     )
@@ -516,7 +523,7 @@ async fn models_and_chat_completions_merge_peer_advertised_models() {
         tool_choice: None,
         response_format: None,
     };
-    let chat_resp = chat_completions(State(state.clone()), HeaderMap::new(), Json(req)).await;
+    let chat_resp = chat_completions(State(state.clone()), None, HeaderMap::new(), Json(req)).await;
     assert_eq!(chat_resp.status(), StatusCode::OK);
 
     state.net.shutdown().await;
@@ -668,7 +675,7 @@ async fn test_chatml_im_end_halts_and_default_repetition_penalty_is_1_1() {
         tool_choice: None,
         response_format: None,
     };
-    let resp = chat_completions(State(state.clone()), HeaderMap::new(), Json(req)).await;
+    let resp = chat_completions(State(state.clone()), None, HeaderMap::new(), Json(req)).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = response_json(resp).await;
     assert_eq!(body["choices"][0]["message"]["content"], "k");
@@ -1161,7 +1168,7 @@ async fn test_swarm_status_exposes_stage_forward_steps_rag_silos_and_governance_
         "Bearer secret-key".parse().unwrap(),
     );
     let uri: axum::http::Uri = "/v1/swarm/status?format=json".parse().unwrap();
-    let resp = status(State(state.clone()), uri, headers.clone()).await;
+    let resp = status(State(state.clone()), None, uri, headers.clone()).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = response_json(resp).await;
     assert_eq!(body["kv_quant_mode"], "turboquant");
@@ -1178,7 +1185,7 @@ async fn test_swarm_status_exposes_stage_forward_steps_rag_silos_and_governance_
     assert!(body["audit_rate"].as_f64().is_some());
 
     let m_uri: axum::http::Uri = "/metrics?format=prom".parse().unwrap();
-    let m_resp = metrics(State(state.clone()), m_uri, headers).await;
+    let m_resp = metrics(State(state.clone()), None, m_uri, headers).await;
     assert_eq!(m_resp.status(), StatusCode::OK);
     let prom_bytes = to_bytes(m_resp.into_body(), 1024 * 1024).await.unwrap();
     let prom = String::from_utf8_lossy(&prom_bytes);
@@ -1581,7 +1588,7 @@ async fn test_constant_time_bearer_auth_enforces_exact_match() {
 
     let state = test_state(Some(expected.to_string())).await;
 
-    let missing = authorize_and_rate_limit(&state, &HeaderMap::new(), false)
+    let missing = authorize_and_rate_limit(&state, None, &HeaderMap::new(), false)
         .await
         .expect_err("missing bearer header must be rejected");
     assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
@@ -1591,7 +1598,7 @@ async fn test_constant_time_bearer_auth_enforces_exact_match() {
         axum::http::header::AUTHORIZATION,
         "Bearer wrong-token".parse().unwrap(),
     );
-    let wrong = authorize_and_rate_limit(&state, &wrong_headers, false)
+    let wrong = authorize_and_rate_limit(&state, None, &wrong_headers, false)
         .await
         .expect_err("mismatched bearer token must be rejected");
     assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
@@ -1601,7 +1608,7 @@ async fn test_constant_time_bearer_auth_enforces_exact_match() {
         axum::http::header::AUTHORIZATION,
         format!("Bearer {expected}").parse().unwrap(),
     );
-    assert!(authorize_and_rate_limit(&state, &ok_headers, false)
+    assert!(authorize_and_rate_limit(&state, None, &ok_headers, false)
         .await
         .is_ok());
 
@@ -1790,6 +1797,7 @@ async fn test_status_marks_is_local_and_throughput_smooths_across_concurrent_pol
 
     let status_resp = status(
         State(state.clone()),
+        None,
         "/v1/swarm/status?format=json".parse().unwrap(),
         accepts("application/json"),
     )
@@ -1966,4 +1974,113 @@ fn test_http_tls_config_loads_valid_pem_and_rejects_invalid_files() {
     assert!(HttpTlsConfig::from_pem_files(&cert_path, &temp_dir.join("missing.key")).is_err());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn trusted_proxy_cidr_and_bounded_rate_limiter_enforce_invariants() {
+    use super::auth::{parse_trusted_proxies, resolve_client_ip, IpCidr, SlidingWindowRateLimiter};
+    use super::cors::{parse_cors_origin, parse_cors_origins};
+    use std::net::{IpAddr, SocketAddr};
+
+    // CIDR parsing & matching (including IPv4-mapped IPv6).
+    let cidr = IpCidr::parse("10.20.0.0/16").unwrap();
+    assert!(cidr.contains("10.20.4.5".parse::<IpAddr>().unwrap()));
+    assert!(cidr.contains("::ffff:10.20.4.5".parse::<IpAddr>().unwrap()));
+    assert!(!cidr.contains("10.21.0.1".parse::<IpAddr>().unwrap()));
+    assert!(IpCidr::parse("10.0.0.1/33").is_err());
+    assert!(IpCidr::parse("not-an-ip").is_err());
+
+    let trusted = parse_trusted_proxies(&["127.0.0.1/32".into(), "10.0.0.0/8".into()]).unwrap();
+    let mut xff_headers = HeaderMap::new();
+    xff_headers.insert("x-forwarded-for", "9.9.9.9, 203.0.113.42".parse().unwrap());
+    xff_headers.insert("x-real-ip", "198.51.100.7".parse().unwrap());
+
+    // Direct untrusted client IP ignores XFF/X-Real-IP completely.
+    let untrusted_peer: SocketAddr = "192.0.2.55:4444".parse().unwrap();
+    assert_eq!(
+        resolve_client_ip(&trusted, Some(untrusted_peer), &xff_headers),
+        "192.0.2.55"
+    );
+
+    // Trusted proxy extracts rightmost non-trusted IP from XFF (defeating left-side spoofing).
+    let trusted_peer: SocketAddr = "10.1.2.3:4444".parse().unwrap();
+    assert_eq!(
+        resolve_client_ip(&trusted, Some(trusted_peer), &xff_headers),
+        "203.0.113.42"
+    );
+
+    // Absent ConnectInfo never trusts proxy headers.
+    assert_eq!(
+        resolve_client_ip(&trusted, None, &xff_headers),
+        "local-unknown"
+    );
+
+    // Bounded SlidingWindowRateLimiter caps buckets and reclaims expired entries.
+    let mut limiter = SlidingWindowRateLimiter::new(4, Duration::from_secs(60));
+    let t0 = Instant::now();
+    for i in 0..20 {
+        assert!(limiter.record_and_check(&format!("198.51.100.{i}"), 5, t0));
+    }
+    assert!(limiter.bucket_count() <= 4);
+
+    // CORS origin parser rejects wildcards, null, paths, and non-HTTP schemes.
+    assert!(parse_cors_origin("*").is_err());
+    assert!(parse_cors_origin("null").is_err());
+    assert!(parse_cors_origin("https://example.com/path").is_err());
+    assert!(parse_cors_origin("javascript:alert(1)").is_err());
+    assert_eq!(
+        parse_cors_origin("HTTPS://App.Example.com:443").unwrap(),
+        parse_cors_origin("https://app.example.com").unwrap()
+    );
+    assert_eq!(
+        parse_cors_origins(&["http://localhost:3000".into()])
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn failed_auth_throttles_per_socket_ip_even_without_rate_limit_rpm() {
+    use super::auth::{authorize_and_rate_limit, FAILED_AUTH_MAX_RPM};
+    use std::net::SocketAddr;
+
+    let expected = "3333333333333333333333333333333333333333333333333333333333333333".to_string();
+    let state = test_state(Some(expected.clone())).await;
+    let attacker_ip: SocketAddr = "203.0.113.77:51000".parse().unwrap();
+    let innocent_ip: SocketAddr = "198.51.100.88:51001".parse().unwrap();
+
+    let mut bad_headers = HeaderMap::new();
+    bad_headers.insert(
+        axum::http::header::AUTHORIZATION,
+        "Bearer wrong-guess".parse().unwrap(),
+    );
+
+    for _ in 0..FAILED_AUTH_MAX_RPM {
+        // Spoofing X-Forwarded-For must not evade the per-socket-IP failed-auth bucket.
+        bad_headers.insert("x-forwarded-for", "1.2.3.4".parse().unwrap());
+        let resp = authorize_and_rate_limit(&state, Some(attacker_ip), &bad_headers, false)
+            .await
+            .expect_err("wrong token must fail");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    let locked = authorize_and_rate_limit(&state, Some(attacker_ip), &bad_headers, false)
+        .await
+        .expect_err("attacker IP must be throttled after 30 failed attempts");
+    assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Innocent separate source IP remains unaffected.
+    let mut ok_headers = HeaderMap::new();
+    ok_headers.insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {expected}").parse().unwrap(),
+    );
+    assert!(
+        authorize_and_rate_limit(&state, Some(innocent_ip), &ok_headers, false)
+            .await
+            .is_ok()
+    );
+
+    state.net.shutdown().await;
 }

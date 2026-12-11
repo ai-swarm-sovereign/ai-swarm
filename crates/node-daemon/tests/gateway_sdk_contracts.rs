@@ -1891,3 +1891,300 @@ async fn test_gateway_native_https_tls_listener_serves_healthz_models_and_creden
     gateway.shutdown().await;
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[tokio::test]
+async fn test_spoofed_xff_does_not_bypass_rate_limit_and_failed_auth_throttles() {
+    let gateway = Orchestrator::start(Config {
+        mode: NodeMode::Client,
+        listen_addr: "127.0.0.1:0".into(),
+        probe_environment: false,
+        total_layers: Some(8),
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("start gateway");
+
+    let tok = load_tokenizer(None).expect("tokenizer");
+    let http = reqwest::Client::new();
+
+    // 1. Spoofed X-Forwarded-For / X-Real-IP cannot bypass real socket-IP rate limits.
+    let state1 = HttpApiState::new(
+        gateway.network().clone(),
+        ClientConfig {
+            total_layers: 8,
+            ..ClientConfig::default()
+        },
+        None,
+        gateway.drafter(),
+        tok.clone(),
+        Duration::from_secs(2),
+        16,
+        vec!["swarm-auto".to_string()],
+        gateway.peer_id().clone(),
+        Some(8),
+        None,
+        Some(2),
+    );
+    let addr1 = free_addr();
+    let (tx1, rx1) = watch::channel(false);
+    let srv1 = spawn_http_api(state1, addr1, rx1);
+    let url1 = format!("http://{addr1}");
+    for _ in 0..40 {
+        if http.get(format!("{url1}/healthz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    for spoof in ["1.1.1.1", "2.2.2.2"] {
+        let r = http
+            .get(format!("{url1}/v1/models"))
+            .header("x-forwarded-for", spoof)
+            .header("x-real-ip", spoof)
+            .send()
+            .await
+            .expect("models within rpm");
+        assert_eq!(r.status().as_u16(), 200);
+    }
+    let blocked = http
+        .get(format!("{url1}/v1/models"))
+        .header("x-forwarded-for", "3.3.3.3")
+        .header("x-real-ip", "4.4.4.4")
+        .send()
+        .await
+        .expect("models over rpm");
+    assert_eq!(blocked.status().as_u16(), 429);
+
+    let _ = tx1.send(true);
+    let _ = srv1.await;
+
+    // 2. With --trusted-proxies, failed auth throttles per forwarded IP (30/min) without starving others.
+    let trusted = node_daemon::http_api::parse_trusted_proxies(&["127.0.0.1/32".into()])
+        .expect("parse trusted proxies");
+    let secret = "contract-secret-token".to_string();
+    let state2 = HttpApiState::new(
+        gateway.network().clone(),
+        ClientConfig {
+            total_layers: 8,
+            ..ClientConfig::default()
+        },
+        None,
+        gateway.drafter(),
+        tok,
+        Duration::from_secs(2),
+        16,
+        vec!["swarm-auto".to_string()],
+        gateway.peer_id().clone(),
+        Some(8),
+        Some(secret.clone()),
+        None,
+    )
+    .with_trusted_proxies(trusted);
+    let addr2 = free_addr();
+    let (tx2, rx2) = watch::channel(false);
+    let srv2 = spawn_http_api(state2, addr2, rx2);
+    let url2 = format!("http://{addr2}");
+    for _ in 0..40 {
+        if http.get(format!("{url2}/healthz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    for _ in 0..30 {
+        let r = http
+            .get(format!("{url2}/v1/models"))
+            .header("x-forwarded-for", "198.51.100.20")
+            .bearer_auth("wrong-token")
+            .send()
+            .await
+            .expect("failed auth");
+        assert_eq!(r.status().as_u16(), 401);
+    }
+    let locked = http
+        .get(format!("{url2}/v1/models"))
+        .header("x-forwarded-for", "198.51.100.20")
+        .bearer_auth(&secret)
+        .send()
+        .await
+        .expect("locked ip");
+    assert_eq!(locked.status().as_u16(), 429);
+
+    let other_ok = http
+        .get(format!("{url2}/v1/models"))
+        .header("x-forwarded-for", "198.51.100.10")
+        .bearer_auth(&secret)
+        .send()
+        .await
+        .expect("other ip unaffected");
+    assert_eq!(other_ok.status().as_u16(), 200);
+
+    let _ = tx2.send(true);
+    let _ = srv2.await;
+    gateway.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_cors_denies_cross_origin_preflight_unless_allow_origins_opts_in() {
+    let gateway = Orchestrator::start(Config {
+        mode: NodeMode::Client,
+        listen_addr: "127.0.0.1:0".into(),
+        probe_environment: false,
+        total_layers: Some(8),
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("start gateway");
+
+    let tok = load_tokenizer(None).expect("tokenizer");
+    let http = reqwest::Client::new();
+
+    // 1. Default CORS (empty allowlist) denies cross-origin preflight and emits no ACAO header.
+    let state1 = HttpApiState::new(
+        gateway.network().clone(),
+        ClientConfig {
+            total_layers: 8,
+            ..ClientConfig::default()
+        },
+        None,
+        gateway.drafter(),
+        tok.clone(),
+        Duration::from_secs(2),
+        16,
+        vec!["swarm-auto".to_string()],
+        gateway.peer_id().clone(),
+        Some(8),
+        None,
+        None,
+    );
+    let addr1 = free_addr();
+    let (tx1, rx1) = watch::channel(false);
+    let srv1 = spawn_http_api(state1, addr1, rx1);
+    let url1 = format!("http://{addr1}");
+    for _ in 0..40 {
+        if http.get(format!("{url1}/healthz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let denied_preflight = http
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{url1}/v1/chat/completions"),
+        )
+        .header("origin", "https://evil.example")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .expect("denied preflight");
+    assert_eq!(denied_preflight.status().as_u16(), 403);
+    assert!(denied_preflight
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+
+    let simple_cross_origin = http
+        .get(format!("{url1}/healthz"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .expect("simple cross-origin");
+    assert_eq!(simple_cross_origin.status().as_u16(), 200);
+    assert!(simple_cross_origin
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+
+    let _ = tx1.send(true);
+    let _ = srv1.await;
+
+    // 2. Explicit --cors-allow-origins permits only the configured origin.
+    let cors_origins =
+        node_daemon::http_api::parse_cors_origins(&["https://console.example.com".into()])
+            .expect("parse cors origins");
+    let state2 = HttpApiState::new(
+        gateway.network().clone(),
+        ClientConfig {
+            total_layers: 8,
+            ..ClientConfig::default()
+        },
+        None,
+        gateway.drafter(),
+        tok,
+        Duration::from_secs(2),
+        16,
+        vec!["swarm-auto".to_string()],
+        gateway.peer_id().clone(),
+        Some(8),
+        None,
+        None,
+    )
+    .with_cors_allow_origins(cors_origins);
+    let addr2 = free_addr();
+    let (tx2, rx2) = watch::channel(false);
+    let srv2 = spawn_http_api(state2, addr2, rx2);
+    let url2 = format!("http://{addr2}");
+    for _ in 0..40 {
+        if http.get(format!("{url2}/healthz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let ok_preflight = http
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{url2}/v1/chat/completions"),
+        )
+        .header("origin", "https://console.example.com")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .expect("allowed preflight");
+    assert_eq!(ok_preflight.status().as_u16(), 204);
+    assert_eq!(
+        ok_preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://console.example.com")
+    );
+
+    let bad_preflight = http
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{url2}/v1/chat/completions"),
+        )
+        .header("origin", "https://evil.example")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .expect("disallowed preflight");
+    assert_eq!(bad_preflight.status().as_u16(), 403);
+    assert!(bad_preflight
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+
+    let ok_get = http
+        .get(format!("{url2}/healthz"))
+        .header("origin", "https://console.example.com")
+        .send()
+        .await
+        .expect("allowed get");
+    assert_eq!(ok_get.status().as_u16(), 200);
+    assert_eq!(
+        ok_get
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://console.example.com")
+    );
+
+    let _ = tx2.send(true);
+    let _ = srv2.await;
+    gateway.shutdown().await;
+}

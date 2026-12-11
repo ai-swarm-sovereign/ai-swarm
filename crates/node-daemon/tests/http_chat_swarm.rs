@@ -538,21 +538,15 @@ async fn serve_without_total_layers_and_two_zero_flag_contributors_auto_split_28
 #[tokio::test]
 async fn http_api_enforces_bearer_auth_and_rate_limits() {
     let swarm = HttpSwarm::spawn().await;
+
+    // 1. Without --trusted-proxies, spoofed X-Forwarded-For must be ignored (all requests share socket IP).
     let state = swarm.api_state_with_limits(Some("secret-key".to_string()), Some(1));
     let listen_addr = free_addr();
     let base_url = format!("http://{listen_addr}");
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let http_task = spawn_http_api(state, listen_addr, shutdown_rx);
-    wait_for_http(&base_url).await;
-
     let client = reqwest::Client::new();
-
-    let unauth_models = client
-        .get(format!("{base_url}/v1/models"))
-        .send()
-        .await
-        .expect("unauth models");
-    assert_eq!(unauth_models.status(), reqwest::StatusCode::UNAUTHORIZED);
+    wait_for_healthz(&client, &base_url).await;
 
     let auth_models = client
         .get(format!("{base_url}/v1/models"))
@@ -563,8 +557,52 @@ async fn http_api_enforces_bearer_auth_and_rate_limits() {
         .expect("auth models");
     assert!(auth_models.status().is_success());
 
-    let throttled_models = client
+    let spoofed_xff_throttled = client
         .get(format!("{base_url}/v1/models"))
+        .header("Authorization", "Bearer secret-key")
+        .header("x-forwarded-for", "2.2.2.2")
+        .send()
+        .await
+        .expect("spoofed xff throttled");
+    assert_eq!(
+        spoofed_xff_throttled.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), http_task).await;
+
+    // 2. With --trusted-proxies 127.0.0.1/32, forwarded client IPs get independent buckets.
+    let trusted = node_daemon::http_api::parse_trusted_proxies(&["127.0.0.1/32".to_string()])
+        .expect("trusted proxy cidr");
+    let proxy_state = swarm
+        .api_state_with_limits(Some("secret-key".to_string()), Some(1))
+        .with_trusted_proxies(trusted);
+    let proxy_addr = free_addr();
+    let proxy_url = format!("http://{proxy_addr}");
+    let (proxy_tx, proxy_rx) = watch::channel(false);
+    let proxy_task = spawn_http_api(proxy_state, proxy_addr, proxy_rx);
+    wait_for_healthz(&client, &proxy_url).await;
+
+    let unauth_models = client
+        .get(format!("{proxy_url}/v1/models"))
+        .header("x-forwarded-for", "10.0.0.1")
+        .send()
+        .await
+        .expect("unauth models");
+    assert_eq!(unauth_models.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let auth_models = client
+        .get(format!("{proxy_url}/v1/models"))
+        .header("Authorization", "Bearer secret-key")
+        .header("x-forwarded-for", "1.1.1.1")
+        .send()
+        .await
+        .expect("auth models");
+    assert!(auth_models.status().is_success());
+
+    let throttled_models = client
+        .get(format!("{proxy_url}/v1/models"))
         .header("Authorization", "Bearer secret-key")
         .header("x-forwarded-for", "1.1.1.1")
         .send()
@@ -576,7 +614,8 @@ async fn http_api_enforces_bearer_auth_and_rate_limits() {
     );
 
     let unauth_chat = client
-        .post(format!("{base_url}/v1/chat/completions"))
+        .post(format!("{proxy_url}/v1/chat/completions"))
+        .header("x-forwarded-for", "10.0.0.3")
         .json(&json!({
             "model": "mock-32",
             "messages": [{"role": "user", "content": "hello"}],
@@ -588,7 +627,7 @@ async fn http_api_enforces_bearer_auth_and_rate_limits() {
     assert_eq!(unauth_chat.status(), reqwest::StatusCode::UNAUTHORIZED);
 
     let auth_chat = client
-        .post(format!("{base_url}/v1/chat/completions"))
+        .post(format!("{proxy_url}/v1/chat/completions"))
         .header("Authorization", "Bearer secret-key")
         .header("x-forwarded-for", "2.2.2.2")
         .json(&json!({
@@ -601,8 +640,8 @@ async fn http_api_enforces_bearer_auth_and_rate_limits() {
         .expect("auth chat");
     assert!(auth_chat.status().is_success());
 
-    let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), http_task).await;
+    let _ = proxy_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), proxy_task).await;
     swarm.shutdown().await;
 }
 
