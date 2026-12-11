@@ -145,6 +145,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          pattern: bin-*
           path: release-assets
           merge-multiple: true
       - name: Package Docker Compose quickstart bundle & SHA256SUMS.txt
