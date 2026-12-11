@@ -4,15 +4,16 @@
 
 use super::auth::{authorize_and_rate_limit, error_response, openai_error_response};
 use super::HttpApiState;
-use crate::cli::launch::build_http_base_url;
+use crate::cli::launch::build_http_base_url_with_tls;
 use crate::orchestrator::scanner::{
     mark_credentials_revealed, mask_secret_last4, rotate_api_token,
 };
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 
 fn no_store(mut resp: Response) -> Response {
@@ -25,12 +26,59 @@ fn no_store(mut resp: Response) -> Response {
     resp
 }
 
+pub(super) fn is_loopback_socket_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn is_loopback_listen_addr(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return is_loopback_socket_ip(sock.ip());
+    }
+    trimmed
+        .split_once(':')
+        .is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost"))
+}
+
+fn enforce_credential_transport_security(
+    state: &HttpApiState,
+    peer_addr: Option<SocketAddr>,
+) -> Result<(), Box<Response>> {
+    if state.http_tls_enabled || state.allow_remote_credential_reveal {
+        return Ok(());
+    }
+    let is_loopback = match peer_addr {
+        Some(sock) => is_loopback_socket_ip(sock.ip()),
+        None => is_loopback_listen_addr(&state.http_listen_addr),
+    };
+    if !is_loopback {
+        return Err(Box::new(openai_error_response(
+            StatusCode::FORBIDDEN,
+            "Credential reveal and token rotation are restricted to loopback or HTTPS unless --allow-remote-credential-reveal is set.".to_string(),
+            "invalid_request_error",
+            Some("remote_cleartext_reveal_forbidden"),
+        )));
+    }
+    Ok(())
+}
+
 /// `POST /v1/swarm/credentials/reveal` — returns generated credentials once per
 /// creation/rotation window (`Cache-Control: no-store`), or `410 Gone` once acked.
 pub(super) async fn post_credentials_reveal(
     State(state): State<HttpApiState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(resp) =
+        enforce_credential_transport_security(&state, connect_info.as_ref().map(|c| c.0))
+    {
+        return no_store(*resp);
+    }
     if let Err(resp) = authorize_and_rate_limit(&state, &headers, false).await {
         return no_store(*resp);
     }
@@ -54,7 +102,7 @@ pub(super) async fn post_credentials_reveal(
     let (masked_token, token_last4) = mask_secret_last4(&api_key);
     let cluster_secret = state.current_cluster_secret();
     let join_uri = state.build_join_uri();
-    let gateway_url = build_http_base_url(&state.http_listen_addr);
+    let gateway_url = build_http_base_url_with_tls(&state.http_listen_addr, state.http_tls_enabled);
     no_store(
         (
             StatusCode::OK,
@@ -231,8 +279,14 @@ fn validate_token_rotate_csrf(
 /// and opens the one-time UI reveal window (`Cache-Control: no-store`).
 pub(super) async fn post_token_rotate(
     State(state): State<HttpApiState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(resp) =
+        enforce_credential_transport_security(&state, connect_info.as_ref().map(|c| c.0))
+    {
+        return no_store(*resp);
+    }
     if !state.has_api_key() {
         return no_store(openai_error_response(
             StatusCode::FORBIDDEN,
@@ -266,7 +320,7 @@ pub(super) async fn post_token_rotate(
     state.pending_ui_reveal.store(true, Ordering::SeqCst);
 
     let (masked_token, token_last4) = mask_secret_last4(&new_token);
-    let gateway_url = build_http_base_url(&state.http_listen_addr);
+    let gateway_url = build_http_base_url_with_tls(&state.http_listen_addr, state.http_tls_enabled);
 
     no_store(
         (

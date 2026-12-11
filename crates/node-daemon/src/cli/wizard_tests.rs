@@ -390,3 +390,29 @@ fn occupied_saved_port_allows_reconfigure_branch() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wizard_from_args_keeps_http_loopback_even_when_quic_is_lan_wildcard() {
+    let _env = crate::cli::tests::EnvGuard::acquire();
+    let dir = temp_test_dir("wizard_loopback_http");
+    let args = CliArgs::try_parse_from(["harmony", "--listen-addr", "0.0.0.0:7777"]).unwrap();
+    let opts = WizardRunOpts::from_args(&args, sample_hw());
+    assert_eq!(opts.http_listen_addr, "127.0.0.1:8787");
+
+    let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = sock.local_addr().unwrap().port();
+    drop(sock);
+
+    let mut opts = opts;
+    opts.data_dir = dir.clone();
+    opts.base_port = port;
+    let mut input = Cursor::new(b"1\n2\n1\n1\n1\n".to_vec());
+    let mut output = Vec::new();
+    let res = run_wizard_with_opts(&args, opts, &mut input, &mut output).unwrap();
+
+    assert!(res.saved.listen_addr.starts_with("0.0.0.0:"));
+    assert_eq!(res.saved.http_listen_addr, "127.0.0.1:8787");
+    assert_eq!(res.runtime.http_listen_addr, "127.0.0.1:8787");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

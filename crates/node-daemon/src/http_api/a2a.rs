@@ -359,11 +359,16 @@ pub(super) async fn get_agent_card(
     } else {
         Vec::new()
     };
+    let scheme = if state.http_tls_enabled {
+        "https"
+    } else {
+        "http"
+    };
     Json(json!({
         "name": "Harmony Sovereign Gateway",
         "description": "Decentralized speculative-decoding inference, federated RAG, and Starlark recursive deep-research gateway.",
         "version": env!("CARGO_PKG_VERSION"),
-        "url": format!("http://{host}"),
+        "url": format!("{scheme}://{host}"),
         "capabilities": {
             "streaming": true,
             "stateTransitionHistory": true

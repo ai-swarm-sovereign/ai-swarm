@@ -12,8 +12,11 @@ mod rag_documents;
 mod rag_research;
 mod recommend;
 pub mod scheduler;
+mod tls;
 mod tools_json;
 mod web_assets;
+
+pub use tls::HttpTlsConfig;
 
 #[cfg(test)]
 mod tests;
@@ -104,6 +107,8 @@ pub struct HttpApiState {
     data_dir: std::path::PathBuf,
     trusted_providers: Vec<String>,
     http_listen_addr: String,
+    pub(super) http_tls_enabled: bool,
+    pub(super) allow_remote_credential_reveal: bool,
 }
 
 const THROUGHPUT_WINDOW: Duration = Duration::from_secs(5);
@@ -266,6 +271,8 @@ impl HttpApiState {
             data_dir: resolve_data_dir(None),
             trusted_providers: vec!["huggingface".to_string()],
             http_listen_addr: "127.0.0.1:8787".to_string(),
+            http_tls_enabled: false,
+            allow_remote_credential_reveal: false,
         }
     }
 
@@ -283,6 +290,17 @@ impl HttpApiState {
         if !http_listen_addr.trim().is_empty() {
             self.http_listen_addr = http_listen_addr;
         }
+        self
+    }
+
+    /// Configure gateway HTTP transport security policy (`http_tls_enabled` and cleartext remote reveal override).
+    pub fn with_http_security(
+        mut self,
+        http_tls_enabled: bool,
+        allow_remote_credential_reveal: bool,
+    ) -> Self {
+        self.http_tls_enabled = http_tls_enabled;
+        self.allow_remote_credential_reveal = allow_remote_credential_reveal;
         self
     }
 
@@ -630,27 +648,49 @@ fn build_http_router(state: HttpApiState) -> Router {
 }
 
 async fn serve_http_listener(
-    state: HttpApiState,
+    mut state: HttpApiState,
     listener: tokio::net::TcpListener,
+    tls: Option<HttpTlsConfig>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let app = build_http_router(state);
     let listen_addr = listener.local_addr().ok();
-    info!(?listen_addr, "HTTP API listening (TCP_NODELAY enabled)");
+    if tls.is_some() {
+        state.http_tls_enabled = true;
+    }
+    let app = build_http_router(state).into_make_service_with_connect_info::<SocketAddr>();
 
-    let server =
-        axum::serve(NoDelayTcpListener(listener), app).with_graceful_shutdown(async move {
+    if let Some(tls_cfg) = tls {
+        let tls_listener = match tls::TlsTcpListener::new(listener, tls_cfg) {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(?listen_addr, error = %e, "HTTPS API listener setup failed");
+                return;
+            }
+        };
+        info!(?listen_addr, "HTTPS API listening (rustls + TCP_NODELAY enabled)");
+        let server = axum::serve(tls_listener, app).with_graceful_shutdown(async move {
             let _ = shutdown.changed().await;
         });
-    if let Err(e) = server.await {
-        warn!(error = %e, "HTTP API server stopped with an error");
+        if let Err(e) = server.await {
+            warn!(error = %e, "HTTPS API server stopped with an error");
+        }
+    } else {
+        info!(?listen_addr, "HTTP API listening (TCP_NODELAY enabled)");
+        let server =
+            axum::serve(NoDelayTcpListener(listener), app).with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            });
+        if let Err(e) = server.await {
+            warn!(error = %e, "HTTP API server stopped with an error");
+        }
     }
 }
 
-/// Bind `listen_addr` and spawn the gateway HTTP API task until `shutdown` fires.
-pub fn spawn_http_api(
+/// Bind `listen_addr` and spawn the gateway HTTP/HTTPS API task until `shutdown` fires.
+pub fn spawn_http_api_with_tls(
     state: HttpApiState,
     listen_addr: SocketAddr,
+    tls: Option<HttpTlsConfig>,
     shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -661,8 +701,17 @@ pub fn spawn_http_api(
                 return;
             }
         };
-        serve_http_listener(state, listener, shutdown).await;
+        serve_http_listener(state, listener, tls, shutdown).await;
     })
+}
+
+/// Bind `listen_addr` and spawn the gateway HTTP API task until `shutdown` fires.
+pub fn spawn_http_api(
+    state: HttpApiState,
+    listen_addr: SocketAddr,
+    shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    spawn_http_api_with_tls(state, listen_addr, None, shutdown)
 }
 
 /// Spawn the gateway HTTP API task using an already-bound [`tokio::net::TcpListener`].
@@ -671,7 +720,7 @@ pub fn spawn_http_api_with_listener(
     listener: tokio::net::TcpListener,
     shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
-    tokio::spawn(serve_http_listener(state, listener, shutdown))
+    tokio::spawn(serve_http_listener(state, listener, None, shutdown))
 }
 
 pub(super) fn available_model_ids(state: &HttpApiState) -> Vec<String> {

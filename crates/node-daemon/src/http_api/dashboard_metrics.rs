@@ -5,7 +5,7 @@ use super::auth::authorize_and_rate_limit;
 use super::{
     available_adapter_ids, available_model_ids, infer_total_layers, unix_now, HttpApiState,
 };
-use crate::cli::launch::build_http_base_url;
+use crate::cli::launch::build_http_base_url_with_tls;
 use crate::orchestrator::scanner::{load_credentials_revealed, mask_secret_last4};
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -516,6 +516,7 @@ pub(super) async fn status(
         "rag_max_context_tokens": state.rag_max_context_tokens,
         "cluster_auth_enabled": state.net.has_admission_control(),
         "api_auth_enabled": api_auth_enabled,
+        "http_tls_enabled": state.http_tls_enabled,
         "credentials": {
             "api_auth_enabled": api_auth_enabled,
             "masked_token": masked_token,
@@ -527,7 +528,7 @@ pub(super) async fn status(
             "peer_id": state.local_peer_id,
             "join_host": state.join_host(),
             "has_cluster_secret": state.has_cluster_secret(),
-            "gateway_url": build_http_base_url(&state.http_listen_addr),
+            "gateway_url": build_http_base_url_with_tls(&state.http_listen_addr, state.http_tls_enabled),
         },
         "allowed_peers_count": allowed_peers_count,
         "audit_rate": state.client_cfg.audit_rate,

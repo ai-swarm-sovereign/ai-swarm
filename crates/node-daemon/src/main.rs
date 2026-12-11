@@ -4,8 +4,9 @@
 use anyhow::{bail, Result};
 use clap::Parser;
 use node_daemon::cli::launch::{
-    build_http_base_url, export_credentials_file, render_harmony_animation,
-    spawn_dashboard_ready_watcher, HarmonyAnimOptions, ONE_TIME_REVEAL_NOTICE,
+    build_http_base_url, build_http_base_url_with_tls, export_credentials_file,
+    render_harmony_animation, spawn_dashboard_ready_watcher_with_tls, HarmonyAnimOptions,
+    ONE_TIME_REVEAL_NOTICE,
 };
 use node_daemon::cli::swarm_config::{
     detect_primary_lan_ip, ensure_cluster_secret, load_swarm_config, resolve_identity_for_port,
@@ -255,7 +256,8 @@ async fn main() -> Result<()> {
     if let Some(export_path) = export_credentials_path.as_deref() {
         if let Some(api_key) = node.api_key() {
             let effective_join_uri = join_uri.clone().or_else(|| node.join_uri());
-            let gateway_url = build_http_base_url(&http_listen_addr);
+            let gateway_url =
+                build_http_base_url_with_tls(&http_listen_addr, node.http_tls_enabled());
             export_credentials_file(
                 export_path,
                 api_key,
@@ -282,7 +284,7 @@ async fn main() -> Result<()> {
         };
         let mark_revealed_dir =
             (reveal_secrets && !explicit_api_key_set).then_some(resolved_data_dir);
-        Some(spawn_dashboard_ready_watcher(
+        Some(spawn_dashboard_ready_watcher_with_tls(
             http_listen_addr,
             local_addr,
             api_token,
@@ -291,6 +293,7 @@ async fn main() -> Result<()> {
             reveal_secrets,
             mark_revealed_dir,
             auto_open,
+            node.http_tls_enabled(),
         ))
     } else {
         if node.initial_credentials_reveal() && node.bootstrap_peers().is_empty() {

@@ -90,7 +90,7 @@ services:
       RAYON_NUM_THREADS: "${RAYON_NUM_THREADS:-1}"
       HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:-docker-net-2026}
     ports:
-      - "8000:8000/tcp"
+      - "${GATEWAY_BIND_IP:-127.0.0.1}:${GATEWAY_PORT:-8000}:8000/tcp"
     volumes:
       - "${MODEL_DIR:-./models/qwen_2_5_1_5}:/models:ro"
       - harmony-data:/var/lib/harmony

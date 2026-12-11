@@ -103,7 +103,7 @@ services:
       HARMONY_API_KEY: ${HARMONY_API_KEY:-}
       RAYON_NUM_THREADS: "${RAYON_NUM_THREADS:-4}"
     ports:
-      - "8000:8000/tcp"
+      - "${GATEWAY_BIND_IP:-127.0.0.1}:${GATEWAY_PORT:-8000}:8000/tcp"
       - "7779:7779/udp"
     volumes:
       - ./data/receipts:/var/lib/harmony

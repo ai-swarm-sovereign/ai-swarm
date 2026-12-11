@@ -126,6 +126,12 @@ pub struct Config {
     pub serve_http: bool,
     /// HTTP listen address for the API.
     pub http_listen_addr: String,
+    /// Optional PEM certificate chain path enabling native HTTPS (`rustls`) on the HTTP gateway.
+    pub http_tls_cert: Option<PathBuf>,
+    /// Optional PEM private key path matching `http_tls_cert`.
+    pub http_tls_key: Option<PathBuf>,
+    /// Explicitly allow `/v1/swarm/credentials/reveal` and `/v1/swarm/token/rotate` over cleartext non-loopback HTTP.
+    pub allow_remote_credential_reveal: bool,
     /// Auto-open the web dashboard in the default browser once `/healthz` is ready.
     pub open_dashboard: bool,
     /// Probe GPUs and localhost runtimes at startup. Always true from the
@@ -250,6 +256,9 @@ impl Default for Config {
             bench_max_tokens: 64,
             serve_http: false,
             http_listen_addr: "127.0.0.1:8787".to_string(),
+            http_tls_cert: None,
+            http_tls_key: None,
+            allow_remote_credential_reveal: false,
             open_dashboard: false,
             probe_environment: true,
         }
@@ -506,6 +515,21 @@ impl From<CliArgs> for Config {
             bench_max_tokens,
             serve_http,
             http_listen_addr,
+            http_tls_cert: a.http_tls_cert.or_else(|| {
+                std::env::var("HARMONY_HTTP_TLS_CERT")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            }),
+            http_tls_key: a.http_tls_key.or_else(|| {
+                std::env::var("HARMONY_HTTP_TLS_KEY")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            }),
+            allow_remote_credential_reveal: a.allow_remote_credential_reveal,
             open_dashboard: a.open,
             probe_environment: true,
         }

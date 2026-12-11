@@ -91,12 +91,18 @@ fn normalize_http_connect_host_port(http_listen_addr: &str) -> String {
     trimmed.to_string()
 }
 
-/// Build the local browser URL for the Web Dashboard (`/dashboard`).
-pub fn build_dashboard_url(http_listen_addr: &str) -> String {
+/// Build the local browser URL for the Web Dashboard (`/dashboard`), using `https://` when TLS is enabled.
+pub fn build_dashboard_url_with_tls(http_listen_addr: &str, tls_enabled: bool) -> String {
+    let scheme = if tls_enabled { "https" } else { "http" };
     format!(
-        "http://{}/dashboard",
+        "{scheme}://{}/dashboard",
         normalize_http_connect_host_port(http_listen_addr)
     )
+}
+
+/// Build the local browser URL for the Web Dashboard (`/dashboard`).
+pub fn build_dashboard_url(http_listen_addr: &str) -> String {
+    build_dashboard_url_with_tls(http_listen_addr, false)
 }
 
 /// Build the local HTTP `/healthz` readiness probe URL.
@@ -122,12 +128,18 @@ pub struct BannerCredentials<'a> {
 pub const ONE_TIME_REVEAL_NOTICE: &str =
     "Save or download these keys now — they will not be displayed again unless rotated via --rotate-token or the Dashboard.";
 
-/// Build the local HTTP gateway base URL (`http://<host>:<port>`).
-pub fn build_http_base_url(http_listen_addr: &str) -> String {
+/// Build the local gateway base URL (`http://<host>:<port>` or `https://<host>:<port>`).
+pub fn build_http_base_url_with_tls(http_listen_addr: &str, tls_enabled: bool) -> String {
+    let scheme = if tls_enabled { "https" } else { "http" };
     format!(
-        "http://{}",
+        "{scheme}://{}",
         normalize_http_connect_host_port(http_listen_addr)
     )
+}
+
+/// Build the local HTTP gateway base URL (`http://<host>:<port>`).
+pub fn build_http_base_url(http_listen_addr: &str) -> String {
+    build_http_base_url_with_tls(http_listen_addr, false)
 }
 
 /// Export credentials to `.env` or `.json` (when `path` ends with `.json`) with `0600`
@@ -329,10 +341,38 @@ pub async fn wait_for_healthz(http_listen_addr: &str, timeout: Duration) -> bool
     }
 }
 
-/// Wait for `/healthz`, print the ready banner (redacting secrets after initial reveal),
+/// Poll TCP readiness on `http_listen_addr` when TLS is enabled (or `GET /healthz` over HTTP).
+pub async fn wait_for_http_ready(
+    http_listen_addr: &str,
+    tls_enabled: bool,
+    timeout: Duration,
+) -> bool {
+    if !tls_enabled {
+        return wait_for_healthz(http_listen_addr, timeout).await;
+    }
+    let target = normalize_http_connect_host_port(http_listen_addr);
+    let deadline = Instant::now() + timeout;
+    loop {
+        if tokio::time::timeout(
+            Duration::from_millis(400),
+            tokio::net::TcpStream::connect(&target),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok())
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait for `/healthz` (or TLS TCP readiness), print the ready banner (redacting secrets after initial reveal),
 /// mark `credentials_revealed = true` on disk if newly revealed, and optionally auto-open the dashboard.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_dashboard_ready_watcher(
+pub fn spawn_dashboard_ready_watcher_with_tls(
     http_listen_addr: String,
     listen_addr: String,
     api_token: Option<String>,
@@ -341,13 +381,14 @@ pub fn spawn_dashboard_ready_watcher(
     reveal_secrets: bool,
     mark_revealed_dir: Option<PathBuf>,
     auto_open: bool,
+    tls_enabled: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let ready = wait_for_healthz(&http_listen_addr, Duration::from_secs(15)).await;
+        let ready = wait_for_http_ready(&http_listen_addr, tls_enabled, Duration::from_secs(15)).await;
         if !ready {
             return;
         }
-        let dashboard_url = build_dashboard_url(&http_listen_addr);
+        let dashboard_url = build_dashboard_url_with_tls(&http_listen_addr, tls_enabled);
         let banner = format_ready_banner_with_credentials(
             &dashboard_url,
             BannerCredentials {
@@ -368,6 +409,32 @@ pub fn spawn_dashboard_ready_watcher(
             open_browser_best_effort(&dashboard_url);
         }
     })
+}
+
+/// Wait for `/healthz`, print the ready banner (redacting secrets after initial reveal),
+/// mark `credentials_revealed = true` on disk if newly revealed, and optionally auto-open the dashboard.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_dashboard_ready_watcher(
+    http_listen_addr: String,
+    listen_addr: String,
+    api_token: Option<String>,
+    cluster_secret: Option<String>,
+    join_uri: Option<String>,
+    reveal_secrets: bool,
+    mark_revealed_dir: Option<PathBuf>,
+    auto_open: bool,
+) -> tokio::task::JoinHandle<()> {
+    spawn_dashboard_ready_watcher_with_tls(
+        http_listen_addr,
+        listen_addr,
+        api_token,
+        cluster_secret,
+        join_uri,
+        reveal_secrets,
+        mark_revealed_dir,
+        auto_open,
+        false,
+    )
 }
 
 #[cfg(test)]

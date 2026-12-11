@@ -59,6 +59,11 @@ fn test_docker_compose_stack_and_observability_files() {
         compose.contains("HARMONY_CLUSTER_SECRET:?"),
         "docker-compose.yml must require HARMONY_CLUSTER_SECRET to be set explicitly"
     );
+    assert!(
+        compose.contains("${GATEWAY_BIND_IP:-127.0.0.1}:${GATEWAY_PORT:-8000}:8000/tcp")
+            && !compose.contains("\"8000:8000/tcp\""),
+        "docker-compose.yml must bind the gateway HTTP port to 127.0.0.1 by default"
+    );
 
     let gpu_compose = must_read(&root.join("deploy/compose/docker-compose.gpu.yml"));
     assert!(

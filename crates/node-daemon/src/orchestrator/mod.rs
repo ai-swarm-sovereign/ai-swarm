@@ -24,7 +24,7 @@ use crate::cli::swarm_config::{detect_primary_lan_ip, SwarmJoinUri};
 use crate::cli::Config;
 use crate::client::{ClientConfig, GenerationReport, SwarmClient};
 use crate::handler::{HandlerStats, NodeHandler, SharedEngine};
-use crate::http_api::{spawn_http_api, HttpApiState};
+use crate::http_api::{spawn_http_api_with_tls, HttpApiState, HttpTlsConfig};
 use crate::lora_sync::{load_adapters_from_dir, AdapterStore};
 use crate::profiler::{HardwareProfile, ResourcePledge};
 use crate::rag::{self, KnowledgeState};
@@ -146,6 +146,7 @@ pub struct Orchestrator {
     cluster_secret: Option<String>,
     cluster_secret_auto_generated: bool,
     initial_credentials_reveal: bool,
+    http_tls_enabled: bool,
 }
 
 fn validate(config: &Config) -> Result<()> {
@@ -160,6 +161,9 @@ fn validate(config: &Config) -> Result<()> {
     }
     if let Some(err) = config.join_uri_parse_error.as_deref() {
         bail!("{err}");
+    }
+    if config.http_tls_cert.is_some() != config.http_tls_key.is_some() {
+        bail!("--http-tls-cert and --http-tls-key must both be provided together");
     }
     if config.query.is_some() && !config.mode.drives_queries() {
         bail!("--query needs --mode client or --mode hybrid; a swarm-node never drives queries");
@@ -397,6 +401,20 @@ impl Orchestrator {
         drafter: Arc<dyn DraftGenerator>,
         tokenizer: Arc<dyn SwarmTokenizer>,
     ) -> Result<Self> {
+        let http_tls = if config.serve_http {
+            match (&config.http_tls_cert, &config.http_tls_key) {
+                (Some(cert), Some(key)) => Some(
+                    HttpTlsConfig::from_pem_files(cert, key)
+                        .context("loading HTTP gateway TLS certificate/key")?,
+                ),
+                (None, None) => None,
+                _ => bail!("--http-tls-cert and --http-tls-key must both be provided together"),
+            }
+        } else {
+            None
+        };
+        let http_tls_enabled = http_tls.is_some();
+
         let BuiltEngine {
             engine,
             kind,
@@ -616,6 +634,7 @@ impl Orchestrator {
             cluster_secret,
             cluster_secret_auto_generated,
             initial_credentials_reveal,
+            http_tls_enabled,
         };
         if let Some(path) = node.config.audit_log_path.clone() {
             let (tx, rx) = mpsc::unbounded_channel();
@@ -662,9 +681,16 @@ impl Orchestrator {
                         node.config.http_listen_addr
                     )
                 })?;
-            node.tasks.push(spawn_http_api(
+            if !http_addr.ip().is_loopback() && http_tls.is_none() {
+                warn!(
+                    http_listen_addr = %http_addr,
+                    "HTTP gateway is bound to a non-loopback address without TLS enabled; pass --http-tls-cert and --http-tls-key to protect Bearer tokens and prompts in transit"
+                );
+            }
+            node.tasks.push(spawn_http_api_with_tls(
                 node.http_api_state(),
                 http_addr,
+                http_tls,
                 node.shutdown_tx.subscribe(),
             ));
         }
@@ -698,6 +724,11 @@ impl Orchestrator {
     /// True when credentials were newly generated or rotated and have not yet been revealed.
     pub fn initial_credentials_reveal(&self) -> bool {
         self.initial_credentials_reveal
+    }
+
+    /// True when native HTTPS (`rustls`) is enabled on the HTTP gateway.
+    pub fn http_tls_enabled(&self) -> bool {
+        self.http_tls_enabled
     }
 
     /// Build a copyable `swarm://<PEER_ID>@<HOST>:<PORT>?token=<SECRET>` join URI
@@ -929,6 +960,10 @@ impl Orchestrator {
             self.config.http_listen_addr.clone(),
         )
         .with_credentials_context(self.cluster_secret.clone(), self.initial_credentials_reveal)
+        .with_http_security(
+            self.http_tls_enabled,
+            self.config.allow_remote_credential_reveal,
+        )
         .with_shared_draft_counter(self.next_draft_id.clone())
     }
 

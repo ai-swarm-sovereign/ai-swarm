@@ -21,6 +21,18 @@ fn dashboard_and_healthz_urls_normalize_wildcard_hosts() {
         build_healthz_url("0.0.0.0:8787"),
         "http://127.0.0.1:8787/healthz"
     );
+    assert_eq!(
+        build_dashboard_url_with_tls("0.0.0.0:8787", true),
+        "https://127.0.0.1:8787/dashboard"
+    );
+    assert_eq!(
+        build_http_base_url_with_tls("0.0.0.0:8443", true),
+        "https://127.0.0.1:8443"
+    );
+    assert_eq!(
+        build_http_base_url_with_tls("127.0.0.1:8787", false),
+        "http://127.0.0.1:8787"
+    );
 }
 
 #[test]

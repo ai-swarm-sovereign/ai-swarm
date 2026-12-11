@@ -1714,3 +1714,178 @@ async fn test_token_rotate_http_auth_csrf_and_secret_stripping_contract() {
     gateway.shutdown().await;
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+async fn send_raw_https_request(
+    addr: SocketAddr,
+    cert_der: rustls::pki_types::CertificateDer<'static>,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der).expect("add test root cert");
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect tcp");
+    let mut tls = connector
+        .connect(server_name, tcp)
+        .await
+        .expect("tls handshake");
+
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n",
+        addr.port()
+    );
+    if let Some(tok) = bearer {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    tls.write_all(req.as_bytes()).await.expect("write http");
+    tls.flush().await.expect("flush http");
+
+    let mut raw = Vec::new();
+    tls.read_to_end(&mut raw).await.expect("read https response");
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .expect("valid HTTP response headers");
+    let status_line = head.lines().next().expect("status line");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("u16 status");
+    (status_code, body.to_string())
+}
+#[tokio::test]
+async fn test_gateway_native_https_tls_listener_serves_healthz_models_and_credentials_reveal() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "harmony-gateway-https-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let generated = rcgen::generate_simple_self_signed(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+    ])
+    .expect("generate self-signed gateway cert");
+    let cert_der = generated.cert.der().clone();
+    let cert_path = temp_dir.join("gateway.crt");
+    let key_path = temp_dir.join("gateway.key");
+    std::fs::write(&cert_path, generated.cert.pem()).unwrap();
+    std::fs::write(&key_path, generated.key_pair.serialize_pem()).unwrap();
+
+    // Mismatched cert without key must fail startup validation immediately.
+    let bad_start = Orchestrator::start(Config {
+        mode: NodeMode::Client,
+        listen_addr: "127.0.0.1:0".into(),
+        serve_http: true,
+        http_tls_cert: Some(cert_path.clone()),
+        http_tls_key: None,
+        probe_environment: false,
+        ..Config::default()
+    })
+    .await;
+    assert!(
+        bad_start.is_err(),
+        "mismatched --http-tls-cert without --http-tls-key must fail"
+    );
+
+    let https_addr = free_addr();
+    let gateway = Orchestrator::start(Config {
+        mode: NodeMode::Client,
+        listen_addr: "127.0.0.1:0".into(),
+        total_layers: Some(8),
+        serve_http: true,
+        http_listen_addr: https_addr.to_string(),
+        http_tls_cert: Some(cert_path),
+        http_tls_key: Some(key_path),
+        data_dir: Some(temp_dir.clone()),
+        probe_environment: true,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .expect("start TLS-enabled gateway");
+    assert!(gateway.http_tls_enabled());
+    let api_key = gateway.api_key().expect("auto-generated api_key").to_string();
+
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(https_addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (health_status, health_body) =
+        send_raw_https_request(https_addr, cert_der.clone(), "GET", "/healthz", None).await;
+    assert_eq!(health_status, 200);
+    let health_json: Value = serde_json::from_str(&health_body).expect("healthz json");
+    assert_eq!(health_json["status"], "ok");
+
+    let (unauth_status, _) =
+        send_raw_https_request(https_addr, cert_der.clone(), "GET", "/v1/models", None).await;
+    assert_eq!(unauth_status, 401);
+
+    let (models_status, models_body) = send_raw_https_request(
+        https_addr,
+        cert_der.clone(),
+        "GET",
+        "/v1/models",
+        Some(&api_key),
+    )
+    .await;
+    assert_eq!(models_status, 200);
+    let models_json: Value = serde_json::from_str(&models_body).expect("models json");
+    assert_eq!(models_json["object"], "list");
+
+    let (status_code, status_body) = send_raw_https_request(
+        https_addr,
+        cert_der.clone(),
+        "GET",
+        "/v1/swarm/status?format=json",
+        Some(&api_key),
+    )
+    .await;
+    assert_eq!(status_code, 200);
+    let status_json: Value = serde_json::from_str(&status_body).expect("status json");
+    assert_eq!(status_json["http_tls_enabled"].as_bool(), Some(true));
+    assert!(status_json["credentials"]["gateway_url"]
+        .as_str()
+        .is_some_and(|u| u.starts_with("https://")));
+
+    let (reveal_status, reveal_body) = send_raw_https_request(
+        https_addr,
+        cert_der,
+        "POST",
+        "/v1/swarm/credentials/reveal",
+        Some(&api_key),
+    )
+    .await;
+    assert_eq!(reveal_status, 200);
+    let reveal_json: Value = serde_json::from_str(&reveal_body).expect("reveal json");
+    assert_eq!(reveal_json["api_key"].as_str(), Some(api_key.as_str()));
+    assert!(reveal_json["gateway_url"]
+        .as_str()
+        .is_some_and(|u| u.starts_with("https://")));
+
+    gateway.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+

@@ -1632,7 +1632,7 @@ async fn test_token_rotate_requires_api_key_csrf_headers_and_strips_cluster_secr
         .with_credentials_context(Some("cluster-secret-must-stay-hidden".to_string()), false);
     let mut valid_csrf = HeaderMap::new();
     valid_csrf.insert("x-harmony-action", "rotate-token".parse().unwrap());
-    let no_auth_resp = post_token_rotate(State(no_auth_state.clone()), valid_csrf).await;
+    let no_auth_resp = post_token_rotate(State(no_auth_state.clone()), None, valid_csrf).await;
     assert_eq!(no_auth_resp.status(), StatusCode::FORBIDDEN);
     no_auth_state.net.shutdown().await;
 
@@ -1658,14 +1658,14 @@ async fn test_token_rotate_requires_api_key_csrf_headers_and_strips_cluster_secr
     };
 
     // Missing X-Harmony-Action -> 403
-    let missing_action = post_token_rotate(State(state.clone()), auth_only()).await;
+    let missing_action = post_token_rotate(State(state.clone()), None, auth_only()).await;
     assert_eq!(missing_action.status(), StatusCode::FORBIDDEN);
 
     // Wrong X-Harmony-Action -> 403
     let mut wrong_action_h = auth_only();
     wrong_action_h.insert("x-harmony-action", "other-action".parse().unwrap());
     assert_eq!(
-        post_token_rotate(State(state.clone()), wrong_action_h)
+        post_token_rotate(State(state.clone()), None, wrong_action_h)
             .await
             .status(),
         StatusCode::FORBIDDEN
@@ -1679,7 +1679,7 @@ async fn test_token_rotate_requires_api_key_csrf_headers_and_strips_cluster_secr
         "https://evil.example".parse().unwrap(),
     );
     assert_eq!(
-        post_token_rotate(State(state.clone()), cross_origin_h)
+        post_token_rotate(State(state.clone()), None, cross_origin_h)
             .await
             .status(),
         StatusCode::FORBIDDEN
@@ -1690,7 +1690,7 @@ async fn test_token_rotate_requires_api_key_csrf_headers_and_strips_cluster_secr
     null_origin_h.insert("x-harmony-action", "rotate-token".parse().unwrap());
     null_origin_h.insert(axum::http::header::ORIGIN, "null".parse().unwrap());
     assert_eq!(
-        post_token_rotate(State(state.clone()), null_origin_h)
+        post_token_rotate(State(state.clone()), None, null_origin_h)
             .await
             .status(),
         StatusCode::FORBIDDEN
@@ -1704,7 +1704,7 @@ async fn test_token_rotate_requires_api_key_csrf_headers_and_strips_cluster_secr
         "http://127.0.0.1:9999".parse().unwrap(),
     );
     assert_eq!(
-        post_token_rotate(State(state.clone()), port_mismatch_h)
+        post_token_rotate(State(state.clone()), None, port_mismatch_h)
             .await
             .status(),
         StatusCode::FORBIDDEN
@@ -1716,7 +1716,9 @@ async fn test_token_rotate_requires_api_key_csrf_headers_and_strips_cluster_secr
         h.insert("x-harmony-action", "rotate-token".parse().unwrap());
         h.insert("sec-fetch-site", bad_site.parse().unwrap());
         assert_eq!(
-            post_token_rotate(State(state.clone()), h).await.status(),
+            post_token_rotate(State(state.clone()), None, h)
+                .await
+                .status(),
             StatusCode::FORBIDDEN,
             "Sec-Fetch-Site: {bad_site} must be rejected"
         );
@@ -1730,7 +1732,7 @@ async fn test_token_rotate_requires_api_key_csrf_headers_and_strips_cluster_secr
         axum::http::header::ORIGIN,
         "http://127.0.0.1:8787".parse().unwrap(),
     );
-    let ok_resp = post_token_rotate(State(state.clone()), ok_h).await;
+    let ok_resp = post_token_rotate(State(state.clone()), None, ok_h).await;
     assert_eq!(ok_resp.status(), StatusCode::OK);
     assert!(ok_resp
         .headers()
@@ -1818,4 +1820,138 @@ async fn test_status_marks_is_local_and_throughput_smooths_across_concurrent_pol
     );
 
     state.net.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_credentials_reveal_and_rotate_reject_cleartext_non_loopback_unless_tls_or_override() {
+    use super::credentials::{post_credentials_reveal, post_token_rotate};
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "harmony-remote-reveal-unit-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let api_key = "2222222222222222222222222222222222222222222222222222222222222222".to_string();
+    let base_state = test_state(Some(api_key.clone()))
+        .await
+        .with_onboarding_options(
+            temp_dir.clone(),
+            vec!["huggingface".to_string()],
+            "0.0.0.0:8787".to_string(),
+        )
+        .with_credentials_context(Some("cluster-secret-for-test".to_string()), true);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {api_key}").parse().unwrap(),
+    );
+    headers.insert(axum::http::header::HOST, "192.168.1.10:8787".parse().unwrap());
+    headers.insert("x-harmony-action", "rotate-token".parse().unwrap());
+
+    let remote_peer = ConnectInfo("192.168.1.44:54321".parse::<SocketAddr>().unwrap());
+    let loopback_peer = ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap());
+    let v4_mapped_loopback =
+        ConnectInfo("[::ffff:127.0.0.1]:54321".parse::<SocketAddr>().unwrap());
+
+    // 1. Cleartext non-loopback peer -> 403 Forbidden for both reveal and rotate.
+    let reveal_remote =
+        post_credentials_reveal(State(base_state.clone()), Some(remote_peer), headers.clone())
+            .await;
+    assert_eq!(reveal_remote.status(), StatusCode::FORBIDDEN);
+    let reveal_body = response_json(reveal_remote).await;
+    assert_eq!(
+        reveal_body["error"]["code"].as_str(),
+        Some("remote_cleartext_reveal_forbidden")
+    );
+
+    let rotate_remote =
+        post_token_rotate(State(base_state.clone()), Some(remote_peer), headers.clone()).await;
+    assert_eq!(rotate_remote.status(), StatusCode::FORBIDDEN);
+
+    // 2. Cleartext wildcard listen_addr without ConnectInfo -> also 403 Forbidden.
+    let reveal_no_ci =
+        post_credentials_reveal(State(base_state.clone()), None, headers.clone()).await;
+    assert_eq!(reveal_no_ci.status(), StatusCode::FORBIDDEN);
+
+    // 3. Loopback peer (IPv4 and IPv4-mapped IPv6) -> 200 OK over HTTP.
+    let reveal_v4_mapped = post_credentials_reveal(
+        State(base_state.clone()),
+        Some(v4_mapped_loopback),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(reveal_v4_mapped.status(), StatusCode::OK);
+    let mapped_json = response_json(reveal_v4_mapped).await;
+    assert_eq!(mapped_json["gateway_url"], "http://127.0.0.1:8787");
+
+    let reveal_loopback = post_credentials_reveal(
+        State(base_state.clone()),
+        Some(loopback_peer),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(reveal_loopback.status(), StatusCode::OK);
+
+    // 4. Non-loopback peer with TLS enabled -> 200 OK with https:// gateway_url.
+    let tls_state = base_state.clone().with_http_security(true, false);
+    let reveal_tls =
+        post_credentials_reveal(State(tls_state.clone()), Some(remote_peer), headers.clone())
+            .await;
+    assert_eq!(reveal_tls.status(), StatusCode::OK);
+    let tls_json = response_json(reveal_tls).await;
+    assert_eq!(tls_json["gateway_url"], "https://127.0.0.1:8787");
+
+    // 5. Non-loopback peer with --allow-remote-credential-reveal override -> 200 OK.
+    let override_state = base_state.clone().with_http_security(false, true);
+    let reveal_override = post_credentials_reveal(
+        State(override_state.clone()),
+        Some(remote_peer),
+        headers.clone(),
+    )
+    .await;
+    assert_eq!(reveal_override.status(), StatusCode::OK);
+
+    let rotate_override =
+        post_token_rotate(State(override_state), Some(remote_peer), headers).await;
+    assert_eq!(rotate_override.status(), StatusCode::OK);
+
+    base_state.net.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn test_http_tls_config_loads_valid_pem_and_rejects_invalid_files() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "harmony-http-tls-pem-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let cert = rcgen::generate_simple_self_signed(vec![
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+    ])
+    .expect("generate self-signed cert");
+    let cert_path = temp_dir.join("gateway.crt");
+    let key_path = temp_dir.join("gateway.key");
+    let empty_cert_path = temp_dir.join("empty.crt");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+    std::fs::write(&empty_cert_path, "").unwrap();
+
+    assert!(HttpTlsConfig::from_pem_files(&cert_path, &key_path).is_ok());
+    assert!(HttpTlsConfig::from_pem_files(&empty_cert_path, &key_path).is_err());
+    assert!(HttpTlsConfig::from_pem_files(&cert_path, &temp_dir.join("missing.key")).is_err());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

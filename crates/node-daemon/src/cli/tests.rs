@@ -12,6 +12,8 @@ const TRACKED_ENV_VARS: &[&str] = &[
     "HARMONY_UDP_BUSY_POLL_US",
     "HARMONY_STAGE_TIMEOUT_SECS",
     "HARMONY_ALLOW_UNAUTHENTICATED_SWARM",
+    "HARMONY_HTTP_TLS_CERT",
+    "HARMONY_HTTP_TLS_KEY",
     "AI_SWARM_API_KEY",
     "AI_SWARM_CLUSTER_SECRET",
 ];
@@ -890,4 +892,56 @@ fn join_uri_and_no_anim_flags_parse_correctly() {
     assert!(!unauth_args.is_bare_invocation());
     let unauth_cfg: Config = unauth_args.into();
     assert!(unauth_cfg.allow_unauthenticated_cluster);
+}
+
+#[test]
+fn http_tls_and_remote_reveal_flags_require_paired_pem_paths() {
+    let _env = EnvGuard::acquire();
+    let defaults: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(defaults.http_tls_cert, None);
+    assert_eq!(defaults.http_tls_key, None);
+    assert!(!defaults.allow_remote_credential_reveal);
+
+    assert!(
+        parse(&["serve", "--http-tls-cert", "cert.pem"]).is_err(),
+        "--http-tls-cert without --http-tls-key must be rejected"
+    );
+    assert!(
+        parse(&["serve", "--http-tls-key", "key.pem"]).is_err(),
+        "--http-tls-key without --http-tls-cert must be rejected"
+    );
+
+    let paired: Config = parse(&[
+        "serve",
+        "--http-tls-cert",
+        "./tls/cert.pem",
+        "--http-tls-key",
+        "./tls/key.pem",
+        "--allow-remote-credential-reveal",
+    ])
+    .unwrap()
+    .into();
+    assert_eq!(
+        paired.http_tls_cert.as_deref(),
+        Some(std::path::Path::new("./tls/cert.pem"))
+    );
+    assert_eq!(
+        paired.http_tls_key.as_deref(),
+        Some(std::path::Path::new("./tls/key.pem"))
+    );
+    assert!(paired.allow_remote_credential_reveal);
+
+    std::env::set_var("HARMONY_HTTP_TLS_CERT", "/etc/harmony/tls.crt");
+    std::env::set_var("HARMONY_HTTP_TLS_KEY", "/etc/harmony/tls.key");
+    let from_env: Config = parse(&["serve"]).unwrap().into();
+    std::env::remove_var("HARMONY_HTTP_TLS_CERT");
+    std::env::remove_var("HARMONY_HTTP_TLS_KEY");
+    assert_eq!(
+        from_env.http_tls_cert.as_deref(),
+        Some(std::path::Path::new("/etc/harmony/tls.crt"))
+    );
+    assert_eq!(
+        from_env.http_tls_key.as_deref(),
+        Some(std::path::Path::new("/etc/harmony/tls.key"))
+    );
 }
