@@ -537,3 +537,201 @@ fn persistent_identity_file_matches_quic_transport_peer_id() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn unadmitted_peer_oversized_frame_disconnects_before_allocation() {
+    use protocol::{ForwardRequest, LayerRange, SequenceOffset, SessionId, TensorPayload};
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingHandler(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl RequestHandler for CountingHandler {
+        async fn handle(&self, _from: &PeerId, _request: Message) -> Message {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Message::Ack(Ack)
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate: AdmissionGate = Arc::new(|_| false);
+    let server = QuicTransport::bind_with_admission_gate(
+        loopback(),
+        TransportConfig::default(),
+        Arc::new(CountingHandler(calls.clone())),
+        Some(gate),
+    )
+    .unwrap();
+    let client = node(TransportConfig::default());
+    let peer = client
+        .connect(server.local_addr().unwrap(), None)
+        .await
+        .unwrap();
+
+    // Send a >1 MiB ForwardRequest frame from an unadmitted peer.
+    let big_payload = TensorPayload::new(
+        vec![1, 1, 262_144],
+        protocol::DataType::Fp32,
+        vec![0u8; 1024 * 1024],
+    );
+    let oversized_req = Message::ForwardRequest(ForwardRequest {
+        session_id: SessionId(1),
+        sequence_offset: SequenceOffset(0),
+        layer_range: LayerRange { start: 0, end: 8 },
+        activations: big_payload,
+        remaining_hops: Vec::new(),
+        verify_draft_tokens: None,
+        discard_output: false,
+        repetition_penalty: 1.0,
+        penalty_tokens: Vec::new(),
+        draft_id: None,
+        draft_probs: Vec::new(),
+        adapter_id: None,
+        early_exit_threshold: 1.0,
+        grammar: None,
+        prompt_token_len: 0,
+        wire_dtype: None,
+    });
+    let err = client
+        .request(&peer, &oversized_req)
+        .await
+        .expect_err("1 MiB frame from unadmitted peer must fail");
+    assert!(
+        matches!(err, TransportError::Io(_)),
+        "unexpected error: {err}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "handler must not be called"
+    );
+    assert_eq!(
+        server.bytes_received(),
+        0,
+        "oversized pre-admission frame must be rejected before payload read/allocation"
+    );
+    assert!(
+        !client.is_connected(&peer),
+        "server must immediately disconnect unadmitted peer sending oversized frame"
+    );
+
+    client.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unadmitted_peer_allows_only_ping_and_register_until_admitted() {
+    use protocol::{
+        ExecutionMode, LayerRange, LoadMetrics, NodeRole, PeerCapability, PeerRegister,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct GateHandler {
+        calls: Arc<AtomicUsize>,
+        admitted: Arc<Mutex<HashSet<PeerId>>>,
+    }
+
+    #[async_trait]
+    impl RequestHandler for GateHandler {
+        async fn handle(&self, from: &PeerId, request: Message) -> Message {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match request {
+                Message::Ping(p) => Message::Pong(Pong { nonce: p.nonce }),
+                Message::PeerRegister(_) => {
+                    lock(&self.admitted).insert(from.clone());
+                    Message::Ack(Ack)
+                }
+                _ => Message::Ack(Ack),
+            }
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let admitted = Arc::new(Mutex::new(HashSet::new()));
+    let gate_set = admitted.clone();
+    let gate: AdmissionGate = Arc::new(move |peer| lock(&gate_set).contains(peer));
+    let server = QuicTransport::bind_with_admission_gate(
+        loopback(),
+        TransportConfig::default(),
+        Arc::new(GateHandler {
+            calls: calls.clone(),
+            admitted: admitted.clone(),
+        }),
+        Some(gate),
+    )
+    .unwrap();
+    let client = node(TransportConfig::default());
+    let peer = client
+        .connect(server.local_addr().unwrap(), None)
+        .await
+        .unwrap();
+
+    // Small disallowed message tag (Ack = 21) is rejected before handler invocation.
+    let err = client
+        .request(&peer, &Message::Ack(Ack))
+        .await
+        .expect_err("non-Ping/PeerRegister tag must be rejected pre-admission");
+    assert!(
+        matches!(err, TransportError::Io(_)),
+        "unexpected error: {err}"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!client.is_connected(&peer));
+
+    // Reconnect: Ping (tag 4) and PeerRegister (tag 1) succeed pre-admission, flipping the gate.
+    client
+        .connect(server.local_addr().unwrap(), None)
+        .await
+        .unwrap();
+    let pong = client
+        .request(&peer, &Message::Ping(Ping { nonce: 11 }))
+        .await
+        .unwrap();
+    assert_eq!(pong, Message::Pong(Pong { nonce: 11 }));
+
+    let reg = Message::PeerRegister(PeerRegister {
+        admission: None,
+        capability: PeerCapability {
+            peer_id: client.local_peer_id().clone(),
+            available_ram_mb: 1024,
+            available_vram_mb: 0,
+            compute_score: 1.0,
+            rtt_bucket_ms: 0,
+            layer_range: LayerRange { start: 0, end: 8 },
+            quantization_capable: true,
+            uptime_pct: 100.0,
+            execution_mode: ExecutionMode::TensorSlice,
+            listen_addr: String::new(),
+            vocab_fingerprint: 0,
+            answers_subqueries: false,
+            token_input: false,
+            total_layers: Some(8),
+            advertised_models: Vec::new(),
+            specialization: protocol::ComputeSpecialization::default(),
+            advertised_adapters: Vec::new(),
+            activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        },
+        role: NodeRole::ComputeWorker,
+        load: LoadMetrics::default(),
+        knowledge: None,
+        kv_prefix_bloom: Vec::new(),
+        kv_block_tokens: 0,
+    });
+    assert_eq!(
+        client.request(&peer, &reg).await.unwrap(),
+        Message::Ack(Ack)
+    );
+
+    // Now admitted: Ack (tag 21) succeeds.
+    assert_eq!(
+        client.request(&peer, &Message::Ack(Ack)).await.unwrap(),
+        Message::Ack(Ack)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    client.shutdown().await;
+    server.shutdown().await;
+}

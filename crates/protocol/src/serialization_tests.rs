@@ -824,3 +824,64 @@ fn test_load_metrics_kv_quant_and_forward_steps_wire_roundtrip() {
     let decoded = decode_frame(&frame).unwrap();
     assert_eq!(msg, decoded);
 }
+
+#[test]
+fn rejects_bincode_vec_length_bomb_without_oom() {
+    // 16-byte crafted PeerDirectorySync frame whose Vec<PeerRecord> length prefix is u64::MAX.
+    let mut bomb = Vec::with_capacity(18);
+    bomb.push(WIRE_VERSION);
+    bomb.push(MessageType::PeerDirectorySync as u8);
+    bomb.extend_from_slice(&u64::MAX.to_le_bytes());
+    bomb.extend_from_slice(&[0u8; 8]);
+    assert_eq!(bomb.len(), 18);
+
+    assert!(matches!(
+        decode_frame_body(&bomb),
+        Err(ProtocolError::Serialization(_))
+    ));
+    assert!(matches!(
+        decode_frame_body_bytes_with_limit(
+            bytes::Bytes::from(bomb.clone()),
+            MAX_UNADMITTED_FRAME_LEN
+        ),
+        Err(ProtocolError::Serialization(_))
+    ));
+
+    // Crafted PeerRegister (18 bytes) claiming Option::None admission + String len = 64 KiB
+    // must be stopped by the 32 KiB pre-admission bincode limit.
+    let mut reg_bomb = Vec::with_capacity(18);
+    reg_bomb.push(WIRE_VERSION);
+    reg_bomb.push(MessageType::PeerRegister as u8);
+    reg_bomb.push(0u8); // AdmissionProof::None
+    reg_bomb.extend_from_slice(&(64 * 1024u64).to_le_bytes()); // peer_id String length
+    reg_bomb.extend_from_slice(&[b'a'; 7]);
+    assert_eq!(reg_bomb.len(), 18);
+
+    assert!(matches!(
+        decode_frame_body_with_limit(&reg_bomb, MAX_UNADMITTED_FRAME_LEN),
+        Err(ProtocolError::Serialization(_))
+    ));
+}
+
+#[test]
+fn parse_frame_len_with_limit_enforces_unadmitted_cap() {
+    assert_eq!(
+        parse_frame_len_with_limit(
+            (MAX_UNADMITTED_FRAME_LEN as u32).to_be_bytes(),
+            MAX_UNADMITTED_FRAME_LEN
+        )
+        .unwrap(),
+        MAX_UNADMITTED_FRAME_LEN
+    );
+    assert!(matches!(
+        parse_frame_len_with_limit(
+            ((MAX_UNADMITTED_FRAME_LEN + 1) as u32).to_be_bytes(),
+            MAX_UNADMITTED_FRAME_LEN
+        ),
+        Err(ProtocolError::Frame(_))
+    ));
+    assert!(matches!(
+        parse_frame_len_with_limit((1024 * 1024u32).to_be_bytes(), MAX_UNADMITTED_FRAME_LEN),
+        Err(ProtocolError::Frame(_))
+    ));
+}

@@ -295,6 +295,12 @@ impl ControlPlaneNetwork {
         let mut manifests_by_root: HashMap<[u8; 32], (ShardManifestResponse, Vec<String>)> =
             HashMap::new();
         for peer in candidates {
+            if self.has_admission_control() && !self.is_peer_admitted(&peer) {
+                if let Err(e) = self.authenticate_pre_claim(&peer).await {
+                    debug!(peer = %short(&peer), error = %e, "pre-shard admission failed");
+                    continue;
+                }
+            }
             match self.transport.request(&peer, &manifest_req).await {
                 Ok(Message::ShardManifestResponse(resp)) if manifest_is_consistent(&resp) => {
                     manifests_by_root

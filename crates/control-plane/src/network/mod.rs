@@ -35,10 +35,14 @@ pub use p2p_weights::{is_valid_shard_name, LocalShardCatalog, P2P_SHARD_CHUNK_BY
 use crate::discovery::{DiscoveryError, NetworkDiscovery, Result as DiscoveryResult};
 use crate::registry::{LayerPlan, PeerRegistry};
 use crate::router::{PipelineRouter, StageAssignment};
-use crate::transport::{QuicTransport, RequestHandler, TransportConfig, TransportError};
+use crate::transport::{
+    AdmissionGate, QuicTransport, RequestHandler, TransportConfig, TransportError,
+};
 use async_trait::async_trait;
+use bytes::Bytes;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use handler::ControlHandler;
+use protocol::serialization::{encode_frame_chunks, LEN_PREFIX_BYTES, MAX_UNADMITTED_FRAME_LEN};
 use protocol::{
     ClaimLayersRequest, ClaimLayersResponse, ExecutionMode, LayerRange, LoadMetrics, Message,
     NodeRole, PeerCapability, PeerId, PeerRecord, PeerRegister, PublishCentroids, RegisterAck,
@@ -192,7 +196,7 @@ pub struct ControlPlaneNetwork {
     dns_connected_addrs: Mutex<HashMap<SocketAddr, PeerId>>,
     last_allowed_file_modified: Mutex<Option<SystemTime>>,
     admission: Option<AdmissionConfig>,
-    admitted_peers: Mutex<HashSet<PeerId>>,
+    admitted_peers: Arc<Mutex<HashSet<PeerId>>>,
     receipt_signing_key: SigningKey,
     receipt_verifying_key: VerifyingKey,
     work_receipt_observer: RwLock<Option<WorkReceiptObserver>>,
@@ -243,8 +247,17 @@ impl ControlPlaneNetwork {
             data: data_handler,
             net: OnceLock::new(),
         });
-        let transport =
-            QuicTransport::bind(cfg.listen_addr, cfg.transport.clone(), handler.clone())?;
+        let admitted_peers = Arc::new(Mutex::new(HashSet::new()));
+        let admission_gate: Option<AdmissionGate> = cfg.admission.as_ref().map(|_| {
+            let admitted = admitted_peers.clone();
+            Arc::new(move |peer: &PeerId| lock(&admitted).contains(peer)) as AdmissionGate
+        });
+        let transport = QuicTransport::bind_with_admission_gate(
+            cfg.listen_addr,
+            cfg.transport.clone(),
+            handler.clone(),
+            admission_gate,
+        )?;
         let mut seed = [0u8; 32];
         let mut hasher = Sha256::new();
         hasher.update(transport.local_peer_id().as_bytes());
@@ -276,7 +289,7 @@ impl ControlPlaneNetwork {
             dns_connected_addrs: Mutex::new(HashMap::new()),
             last_allowed_file_modified: Mutex::new(None),
             admission: cfg.admission.clone(),
-            admitted_peers: Mutex::new(HashSet::new()),
+            admitted_peers,
             receipt_signing_key,
             receipt_verifying_key,
             work_receipt_observer: RwLock::new(None),
@@ -593,6 +606,18 @@ impl ControlPlaneNetwork {
         let register = self.local_register().ok_or_else(|| {
             DiscoveryError::DhtError("local capability not set; call set_local_capability".into())
         })?;
+        if self.has_admission_control() && !self.is_peer_admitted(peer) {
+            let msg = Message::PeerRegister(register.clone());
+            let body_len = encode_frame_chunks(&msg)
+                .map_err(TransportError::Codec)?
+                .iter()
+                .map(Bytes::len)
+                .sum::<usize>()
+                .saturating_sub(LEN_PREFIX_BYTES);
+            if body_len > MAX_UNADMITTED_FRAME_LEN {
+                self.authenticate_pre_claim(peer).await?;
+            }
+        }
         let request_nonce = register.admission.as_ref().map_or(0, |a| a.nonce);
         match self
             .transport

@@ -29,19 +29,25 @@ pub const WIRE_VERSION: u8 = 5;
 pub const LEN_PREFIX_BYTES: usize = 4;
 /// Size of the version + message-type header that follows the prefix.
 pub const HEADER_BYTES: usize = 2;
-/// Maximum accepted frame body (header + payload).
+/// Maximum accepted frame body (header + payload) for admitted peers.
 pub const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+/// Maximum accepted frame body (header + payload) before cluster admission (`32 KiB`).
+pub const MAX_UNADMITTED_FRAME_LEN: usize = 32 * 1024;
 
-fn codec() -> impl Options {
+fn codec_with_limit(max_len: usize) -> impl Options {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .with_little_endian()
         .reject_trailing_bytes()
-        .with_limit(MAX_FRAME_LEN as u64)
+        .with_limit(max_len as u64)
 }
 
-fn de<T: DeserializeOwned>(payload: &[u8]) -> Result<T> {
-    codec()
+fn codec() -> impl Options {
+    codec_with_limit(MAX_FRAME_LEN)
+}
+
+fn de_with_limit<T: DeserializeOwned>(payload: &[u8], max_len: usize) -> Result<T> {
+    codec_with_limit(max_len)
         .deserialize(payload)
         .map_err(|e| ProtocolError::Serialization(e.to_string()))
 }
@@ -368,20 +374,26 @@ pub fn encode_frame(msg: &Message) -> Result<Vec<u8>> {
     Ok(encode_frame_bytes(msg)?.into())
 }
 
-/// Validate a length prefix and return the body length to read next.
-pub fn parse_frame_len(prefix: [u8; LEN_PREFIX_BYTES]) -> Result<usize> {
+/// Validate a length prefix against an explicit body cap and return the body length to read next.
+pub fn parse_frame_len_with_limit(prefix: [u8; LEN_PREFIX_BYTES], max_len: usize) -> Result<usize> {
+    let effective_max = max_len.min(MAX_FRAME_LEN);
     let len = u32::from_be_bytes(prefix) as usize;
     if len < HEADER_BYTES {
         return Err(ProtocolError::Frame(format!(
             "frame body {len} shorter than {HEADER_BYTES}-byte header"
         )));
     }
-    if len > MAX_FRAME_LEN {
+    if len > effective_max {
         return Err(ProtocolError::Frame(format!(
-            "frame body {len} exceeds maximum {MAX_FRAME_LEN}"
+            "frame body {len} exceeds maximum {effective_max}"
         )));
     }
     Ok(len)
+}
+
+/// Validate a length prefix and return the body length to read next.
+pub fn parse_frame_len(prefix: [u8; LEN_PREFIX_BYTES]) -> Result<usize> {
+    parse_frame_len_with_limit(prefix, MAX_FRAME_LEN)
 }
 
 fn decode_binary_activation_parts(body: &Bytes) -> Result<(usize, ActivationHeader, Bytes)> {
@@ -413,8 +425,16 @@ fn decode_binary_activation_parts(body: &Bytes) -> Result<(usize, ActivationHead
     Ok((HEADER_BYTES + 4 + ctrl_len, hdr, data))
 }
 
-/// Decode a frame body from an owned [`Bytes`] buffer (zero-copy slice for tags `51..=53`).
-pub fn decode_frame_body_bytes(body: Bytes) -> Result<Message> {
+/// Decode a frame body from an owned [`Bytes`] buffer (zero-copy slice for tags `51..=53`),
+/// enforcing `max_len` on both frame size and `bincode` pre-allocation limits.
+pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result<Message> {
+    let effective_max = max_len.min(MAX_FRAME_LEN);
+    if body.len() > effective_max {
+        return Err(ProtocolError::Frame(format!(
+            "frame body {} exceeds maximum {effective_max}",
+            body.len()
+        )));
+    }
     if body.len() < HEADER_BYTES {
         return Err(ProtocolError::Frame("truncated frame header".into()));
     }
@@ -430,7 +450,8 @@ pub fn decode_frame_body_bytes(body: Bytes) -> Result<Message> {
     match kind {
         MessageType::ForwardRequestBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
-            let ctrl: ForwardRequestControlOwned = de(&body[HEADER_BYTES + 4..ctrl_end])?;
+            let ctrl: ForwardRequestControlOwned =
+                de_with_limit(&body[HEADER_BYTES + 4..ctrl_end], effective_max)?;
             let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
             let activations = TensorPayload {
                 shape: hdr.shape_vec(),
@@ -460,7 +481,8 @@ pub fn decode_frame_body_bytes(body: Bytes) -> Result<Message> {
         }
         MessageType::ForwardResponseBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
-            let ctrl: ForwardResponseControlOwned = de(&body[HEADER_BYTES + 4..ctrl_end])?;
+            let ctrl: ForwardResponseControlOwned =
+                de_with_limit(&body[HEADER_BYTES + 4..ctrl_end], effective_max)?;
             let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
             let activations = TensorPayload {
                 shape: hdr.shape_vec(),
@@ -483,7 +505,8 @@ pub fn decode_frame_body_bytes(body: Bytes) -> Result<Message> {
         }
         MessageType::VerifyBatchRequestBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
-            let ctrl: VerifyBatchRequestControlOwned = de(&body[HEADER_BYTES + 4..ctrl_end])?;
+            let ctrl: VerifyBatchRequestControlOwned =
+                de_with_limit(&body[HEADER_BYTES + 4..ctrl_end], effective_max)?;
             let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
             let activations = TensorPayload {
                 shape: hdr.shape_vec(),
@@ -502,12 +525,25 @@ pub fn decode_frame_body_bytes(body: Bytes) -> Result<Message> {
                 prompt_token_len: ctrl.prompt_token_len,
             }))
         }
-        _ => decode_frame_body(&body),
+        _ => decode_frame_body_with_limit(&body, effective_max),
     }
 }
 
-/// Decode a frame body (the bytes after the length prefix).
-pub fn decode_frame_body(body: &[u8]) -> Result<Message> {
+/// Decode a frame body from an owned [`Bytes`] buffer (zero-copy slice for tags `51..=53`).
+pub fn decode_frame_body_bytes(body: Bytes) -> Result<Message> {
+    decode_frame_body_bytes_with_limit(body, MAX_FRAME_LEN)
+}
+
+/// Decode a frame body (the bytes after the length prefix), enforcing `max_len`
+/// on both frame size and `bincode` pre-allocation limits.
+pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Message> {
+    let effective_max = max_len.min(MAX_FRAME_LEN);
+    if body.len() > effective_max {
+        return Err(ProtocolError::Frame(format!(
+            "frame body {} exceeds maximum {effective_max}",
+            body.len()
+        )));
+    }
     if body.len() < HEADER_BYTES {
         return Err(ProtocolError::Frame("truncated frame header".into()));
     }
@@ -520,56 +556,67 @@ pub fn decode_frame_body(body: &[u8]) -> Result<Message> {
     let kind = MessageType::from_u8(tag)
         .ok_or_else(|| ProtocolError::Frame(format!("unknown message type tag {tag}")))?;
 
+    macro_rules! de {
+        ($bytes:expr) => {
+            de_with_limit($bytes, effective_max)
+        };
+    }
+
     Ok(match kind {
-        MessageType::PeerRegister => Message::PeerRegister(de(payload)?),
-        MessageType::RegisterAck => Message::RegisterAck(de(payload)?),
-        MessageType::PeerHeartbeat => Message::PeerHeartbeat(de(payload)?),
-        MessageType::Ping => Message::Ping(de(payload)?),
-        MessageType::Pong => Message::Pong(de(payload)?),
-        MessageType::ClaimLayersRequest => Message::ClaimLayersRequest(de(payload)?),
-        MessageType::ClaimLayersResponse => Message::ClaimLayersResponse(de(payload)?),
-        MessageType::PeerDirectorySync => Message::PeerDirectorySync(de(payload)?),
-        MessageType::PublishCentroids => Message::PublishCentroids(de(payload)?),
-        MessageType::ForwardRequest => Message::ForwardRequest(de(payload)?),
-        MessageType::ForwardResponse => Message::ForwardResponse(de(payload)?),
-        MessageType::VerifyBatchRequest => Message::VerifyBatchRequest(de(payload)?),
-        MessageType::VerifyBatchResponse => Message::VerifyBatchResponse(de(payload)?),
-        MessageType::EvictCacheRequest => Message::EvictCacheRequest(de(payload)?),
-        MessageType::Ack => Message::Ack(de(payload)?),
-        MessageType::RagQueryRequest => Message::RagQueryRequest(de(payload)?),
-        MessageType::RagQueryResponse => Message::RagQueryResponse(de(payload)?),
-        MessageType::SubQueryRequest => Message::SubQueryRequest(de(payload)?),
-        MessageType::SubQueryResponse => Message::SubQueryResponse(de(payload)?),
-        MessageType::CancelSessionRequest => Message::CancelSessionRequest(de(payload)?),
-        MessageType::ExportKvSnapshotRequest => Message::ExportKvSnapshotRequest(de(payload)?),
-        MessageType::ExportKvSnapshotResponse => Message::ExportKvSnapshotResponse(de(payload)?),
-        MessageType::ImportKvSnapshotRequest => Message::ImportKvSnapshotRequest(de(payload)?),
-        MessageType::DiscoDraftRequest => Message::DiscoDraftRequest(de(payload)?),
-        MessageType::DiscoVerifyResponse => Message::DiscoVerifyResponse(de(payload)?),
-        MessageType::DiscoCommitRequest => Message::DiscoCommitRequest(de(payload)?),
-        MessageType::AdapterManifestRequest => Message::AdapterManifestRequest(de(payload)?),
-        MessageType::AdapterManifestResponse => Message::AdapterManifestResponse(de(payload)?),
-        MessageType::AdapterChunkRequest => Message::AdapterChunkRequest(de(payload)?),
-        MessageType::AdapterChunkResponse => Message::AdapterChunkResponse(de(payload)?),
-        MessageType::ShardManifestRequest => Message::ShardManifestRequest(de(payload)?),
-        MessageType::ShardManifestResponse => Message::ShardManifestResponse(de(payload)?),
-        MessageType::ShardChunkRequest => Message::ShardChunkRequest(de(payload)?),
-        MessageType::ShardChunkResponse => Message::ShardChunkResponse(de(payload)?),
-        MessageType::RagIngestRequest => Message::RagIngestRequest(de(payload)?),
-        MessageType::RagIngestResponse => Message::RagIngestResponse(de(payload)?),
-        MessageType::RagDocListRequest => Message::RagDocListRequest(de(payload)?),
-        MessageType::RagDocListResponse => Message::RagDocListResponse(de(payload)?),
-        MessageType::RagDocDeleteRequest => Message::RagDocDeleteRequest(de(payload)?),
-        MessageType::RagDocDeleteResponse => Message::RagDocDeleteResponse(de(payload)?),
-        MessageType::SplitSliceRequest => Message::SplitSliceRequest(de(payload)?),
-        MessageType::SplitSliceResponse => Message::SplitSliceResponse(de(payload)?),
+        MessageType::PeerRegister => Message::PeerRegister(de!(payload)?),
+        MessageType::RegisterAck => Message::RegisterAck(de!(payload)?),
+        MessageType::PeerHeartbeat => Message::PeerHeartbeat(de!(payload)?),
+        MessageType::Ping => Message::Ping(de!(payload)?),
+        MessageType::Pong => Message::Pong(de!(payload)?),
+        MessageType::ClaimLayersRequest => Message::ClaimLayersRequest(de!(payload)?),
+        MessageType::ClaimLayersResponse => Message::ClaimLayersResponse(de!(payload)?),
+        MessageType::PeerDirectorySync => Message::PeerDirectorySync(de!(payload)?),
+        MessageType::PublishCentroids => Message::PublishCentroids(de!(payload)?),
+        MessageType::ForwardRequest => Message::ForwardRequest(de!(payload)?),
+        MessageType::ForwardResponse => Message::ForwardResponse(de!(payload)?),
+        MessageType::VerifyBatchRequest => Message::VerifyBatchRequest(de!(payload)?),
+        MessageType::VerifyBatchResponse => Message::VerifyBatchResponse(de!(payload)?),
+        MessageType::EvictCacheRequest => Message::EvictCacheRequest(de!(payload)?),
+        MessageType::Ack => Message::Ack(de!(payload)?),
+        MessageType::RagQueryRequest => Message::RagQueryRequest(de!(payload)?),
+        MessageType::RagQueryResponse => Message::RagQueryResponse(de!(payload)?),
+        MessageType::SubQueryRequest => Message::SubQueryRequest(de!(payload)?),
+        MessageType::SubQueryResponse => Message::SubQueryResponse(de!(payload)?),
+        MessageType::CancelSessionRequest => Message::CancelSessionRequest(de!(payload)?),
+        MessageType::ExportKvSnapshotRequest => Message::ExportKvSnapshotRequest(de!(payload)?),
+        MessageType::ExportKvSnapshotResponse => Message::ExportKvSnapshotResponse(de!(payload)?),
+        MessageType::ImportKvSnapshotRequest => Message::ImportKvSnapshotRequest(de!(payload)?),
+        MessageType::DiscoDraftRequest => Message::DiscoDraftRequest(de!(payload)?),
+        MessageType::DiscoVerifyResponse => Message::DiscoVerifyResponse(de!(payload)?),
+        MessageType::DiscoCommitRequest => Message::DiscoCommitRequest(de!(payload)?),
+        MessageType::AdapterManifestRequest => Message::AdapterManifestRequest(de!(payload)?),
+        MessageType::AdapterManifestResponse => Message::AdapterManifestResponse(de!(payload)?),
+        MessageType::AdapterChunkRequest => Message::AdapterChunkRequest(de!(payload)?),
+        MessageType::AdapterChunkResponse => Message::AdapterChunkResponse(de!(payload)?),
+        MessageType::ShardManifestRequest => Message::ShardManifestRequest(de!(payload)?),
+        MessageType::ShardManifestResponse => Message::ShardManifestResponse(de!(payload)?),
+        MessageType::ShardChunkRequest => Message::ShardChunkRequest(de!(payload)?),
+        MessageType::ShardChunkResponse => Message::ShardChunkResponse(de!(payload)?),
+        MessageType::RagIngestRequest => Message::RagIngestRequest(de!(payload)?),
+        MessageType::RagIngestResponse => Message::RagIngestResponse(de!(payload)?),
+        MessageType::RagDocListRequest => Message::RagDocListRequest(de!(payload)?),
+        MessageType::RagDocListResponse => Message::RagDocListResponse(de!(payload)?),
+        MessageType::RagDocDeleteRequest => Message::RagDocDeleteRequest(de!(payload)?),
+        MessageType::RagDocDeleteResponse => Message::RagDocDeleteResponse(de!(payload)?),
+        MessageType::SplitSliceRequest => Message::SplitSliceRequest(de!(payload)?),
+        MessageType::SplitSliceResponse => Message::SplitSliceResponse(de!(payload)?),
         MessageType::ForwardRequestBin
         | MessageType::ForwardResponseBin
         | MessageType::VerifyBatchRequestBin => {
-            return decode_frame_body_bytes(Bytes::copy_from_slice(body));
+            return decode_frame_body_bytes_with_limit(Bytes::copy_from_slice(body), effective_max);
         }
-        MessageType::Error => Message::Error(de(payload)?),
+        MessageType::Error => Message::Error(de!(payload)?),
     })
+}
+
+/// Decode a frame body (the bytes after the length prefix).
+pub fn decode_frame_body(body: &[u8]) -> Result<Message> {
+    decode_frame_body_with_limit(body, MAX_FRAME_LEN)
 }
 
 /// Decode a complete frame (length prefix included); the prefix must match

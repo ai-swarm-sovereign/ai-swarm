@@ -862,7 +862,10 @@ async fn unauthenticated_peer_blocked_from_claim_layers_directory_sync_and_data_
         .await
         .expect_err("unadmitted peer must not reserve layers");
     assert!(
-        claim_err.to_string().contains("cluster key") || claim_err.to_string().contains("Rejected"),
+        claim_err.to_string().contains("cluster key")
+            || claim_err.to_string().contains("Rejected")
+            || claim_err.to_string().contains("connection lost")
+            || claim_err.to_string().contains("stream I/O"),
         "{claim_err}"
     );
     assert!(seed.registry().infos().is_empty());
@@ -878,7 +881,9 @@ async fn unauthenticated_peer_blocked_from_claim_layers_directory_sync_and_data_
         .await
         .expect_err("unadmitted peer must not read peer directory");
     assert!(
-        dir_err.to_string().contains("cluster key") || dir_err.to_string().contains("Rejected"),
+        matches!(dir_err, TransportError::Io(_))
+            || dir_err.to_string().contains("cluster key")
+            || dir_err.to_string().contains("Rejected"),
         "{dir_err}"
     );
 
@@ -895,7 +900,9 @@ async fn unauthenticated_peer_blocked_from_claim_layers_directory_sync_and_data_
         .await
         .expect_err("unadmitted peer must not request shard manifests");
     assert!(
-        shard_err.to_string().contains("cluster key") || shard_err.to_string().contains("Rejected"),
+        matches!(shard_err, TransportError::Io(_))
+            || shard_err.to_string().contains("cluster key")
+            || shard_err.to_string().contains("Rejected"),
         "{shard_err}"
     );
 
@@ -926,7 +933,9 @@ async fn unauthenticated_peer_blocked_from_claim_layers_directory_sync_and_data_
         .await
         .expect_err("unadmitted peer must not invoke ForwardRequest");
     assert!(
-        fwd_err.to_string().contains("cluster key") || fwd_err.to_string().contains("Rejected"),
+        matches!(fwd_err, TransportError::Io(_))
+            || fwd_err.to_string().contains("cluster key")
+            || fwd_err.to_string().contains("Rejected"),
         "{fwd_err}"
     );
 
@@ -948,9 +957,52 @@ async fn unauthenticated_peer_blocked_from_claim_layers_directory_sync_and_data_
         .await
         .expect_err("unadmitted peer must not invoke RagQueryRequest");
     assert!(
-        rag_err.to_string().contains("cluster key") || rag_err.to_string().contains("Rejected"),
+        matches!(rag_err, TransportError::Io(_))
+            || rag_err.to_string().contains("cluster key")
+            || rag_err.to_string().contains("Rejected"),
         "{rag_err}"
     );
+
+    // Unadmitted peer sending a 1 MiB frame must be disconnected before payload allocation.
+    rogue.connect_bootstrap(&seed_addr(&seed)).await.unwrap();
+    let before_bytes = seed.transport().bytes_received();
+    let big_payload = TensorPayload::new(
+        vec![1, 1, 262_144],
+        protocol::DataType::Fp32,
+        vec![0u8; 1024 * 1024],
+    );
+    let big_err = rogue
+        .transport()
+        .request(
+            &seed_id,
+            &Message::ForwardRequest(ForwardRequest {
+                session_id: SessionId(3),
+                sequence_offset: protocol::SequenceOffset(0),
+                layer_range: LayerRange { start: 0, end: 8 },
+                activations: big_payload,
+                remaining_hops: Vec::new(),
+                verify_draft_tokens: None,
+                discard_output: false,
+                repetition_penalty: 1.0,
+                penalty_tokens: Vec::new(),
+                draft_id: None,
+                draft_probs: Vec::new(),
+                adapter_id: None,
+                early_exit_threshold: 1.0,
+                grammar: None,
+                prompt_token_len: 0,
+                wire_dtype: None,
+            }),
+        )
+        .await
+        .expect_err("1 MiB frame from unadmitted peer must fail");
+    assert!(matches!(big_err, TransportError::Io(_)), "{big_err}");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        seed.transport().bytes_received() - before_bytes < 1024,
+        "1 MiB frame must be rejected before payload read"
+    );
+    assert!(!rogue.transport().is_connected(&seed_id));
 
     rogue.shutdown().await;
     seed.shutdown().await;

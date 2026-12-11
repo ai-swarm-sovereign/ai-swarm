@@ -22,9 +22,11 @@ mod tests;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use protocol::serialization::{
-    decode_frame_body_bytes, encode_frame_chunks, parse_frame_len, LEN_PREFIX_BYTES,
+    decode_frame_body_bytes, decode_frame_body_bytes_with_limit, encode_frame_chunks,
+    parse_frame_len, parse_frame_len_with_limit, HEADER_BYTES, LEN_PREFIX_BYTES, MAX_FRAME_LEN,
+    MAX_UNADMITTED_FRAME_LEN, WIRE_VERSION,
 };
-use protocol::{Message, PeerId, ProtocolError, RpcError, RpcErrorCode};
+use protocol::{Message, MessageType, PeerId, ProtocolError, RpcError, RpcErrorCode};
 use sim::{FaultySocket, WanSim};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -169,6 +171,10 @@ impl TransportConfig {
     }
 }
 
+/// Predicate evaluated before allocating/deserializing an inbound request frame to
+/// determine whether `peer` has completed cluster admission.
+pub type AdmissionGate = Arc<dyn Fn(&PeerId) -> bool + Send + Sync>;
+
 /// Server-side request handler. Must never block the async runtime: CPU or
 /// GPU work belongs on `spawn_blocking`.
 #[async_trait]
@@ -213,6 +219,55 @@ async fn read_framed_body_bytes(
     Ok(Some(body.freeze()))
 }
 
+async fn read_inbound_frame_bytes(
+    recv: &mut quinn::RecvStream,
+    peer: &PeerId,
+    admission_gate: Option<&AdmissionGate>,
+) -> Result<Option<(Bytes, usize)>, TransportError> {
+    let mut prefix = [0u8; LEN_PREFIX_BYTES];
+    match recv.read_exact(&mut prefix).await {
+        Ok(()) => {}
+        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(e) => return Err(io_err(e)),
+    }
+    // Evaluate admission state when the frame actually arrives (not while the pooled
+    // stream was idle) and enforce the frame cap before any allocation.
+    let admitted = admission_gate.is_none_or(|gate| gate(peer));
+    let max_frame_len = if admitted {
+        MAX_FRAME_LEN
+    } else {
+        MAX_UNADMITTED_FRAME_LEN
+    };
+    let body_len = parse_frame_len_with_limit(prefix, max_frame_len)?;
+    let mut header = [0u8; HEADER_BYTES];
+    recv.read_exact(&mut header).await.map_err(io_err)?;
+    let [version, tag] = header;
+    if !admitted {
+        if version != WIRE_VERSION {
+            return Err(TransportError::Codec(ProtocolError::Frame(format!(
+                "unsupported wire version {version} (expected {WIRE_VERSION})"
+            ))));
+        }
+        let allowed_pre_admission = matches!(
+            MessageType::from_u8(tag),
+            Some(MessageType::Ping | MessageType::PeerRegister)
+        );
+        if !allowed_pre_admission {
+            return Err(TransportError::Codec(ProtocolError::Frame(format!(
+                "message type tag {tag} rejected before cluster admission"
+            ))));
+        }
+    }
+    let mut body = BytesMut::zeroed(body_len);
+    body[..HEADER_BYTES].copy_from_slice(&header);
+    if body_len > HEADER_BYTES {
+        recv.read_exact(&mut body[HEADER_BYTES..])
+            .await
+            .map_err(io_err)?;
+    }
+    Ok(Some((body.freeze(), max_frame_len)))
+}
+
 struct Shared {
     local_id: PeerId,
     cfg: TransportConfig,
@@ -221,6 +276,7 @@ struct Shared {
     /// Node identities are ephemeral, so such a peer is gone for good.
     departed: Mutex<HashSet<PeerId>>,
     handler: Arc<dyn RequestHandler>,
+    admission_gate: Option<AdmissionGate>,
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
     reused_streams: AtomicU64,
@@ -284,12 +340,34 @@ impl Shared {
         dialer(new_dialed_locally) < dialer(old_dialed_locally)
     }
 
+    fn is_peer_admitted(&self, peer: &PeerId) -> bool {
+        self.admission_gate.as_ref().is_none_or(|gate| gate(peer))
+    }
+
+    fn close_rejected_connection(&self, peer: &str, conn: &quinn::Connection, reason: &[u8]) {
+        warn!(
+            peer = %short(peer),
+            local = %short(&self.local_id),
+            reason = %String::from_utf8_lossy(reason),
+            "closing rejected pre-admission connection"
+        );
+        conn.close(1u32.into(), reason);
+        let mut pool = lock(&self.pool);
+        if pool
+            .get(peer)
+            .is_some_and(|l| l.conn.stable_id() == conn.stable_id())
+        {
+            pool.remove(peer);
+        }
+    }
+
     async fn serve_connection(self: Arc<Self>, peer: PeerId, conn: quinn::Connection) {
         while let Ok((send, recv)) = conn.accept_bi().await {
             let shared = self.clone();
             let peer = peer.clone();
+            let conn_ref = conn.clone();
             tokio::spawn(async move {
-                if let Err(e) = shared.serve_stream(&peer, send, recv).await {
+                if let Err(e) = shared.serve_stream(&peer, &conn_ref, send, recv).await {
                     debug!(peer = %short(&peer), error = %e, "inbound stream failed");
                 }
             });
@@ -315,33 +393,72 @@ impl Shared {
     async fn serve_stream(
         &self,
         peer: &PeerId,
+        conn: &quinn::Connection,
         mut send: quinn::SendStream,
         mut recv: quinn::RecvStream,
     ) -> TransportResult<()> {
         let timeout = self.cfg.request_timeout;
+        let gate = self.admission_gate.as_ref();
         loop {
-            let body = match tokio::time::timeout(timeout, read_framed_body_bytes(&mut recv)).await
+            let (body, max_frame_len) = match tokio::time::timeout(
+                timeout,
+                read_inbound_frame_bytes(&mut recv, peer, gate),
+            )
+            .await
             {
-                Ok(Ok(Some(body))) => body,
+                Ok(Ok(Some(frame))) => frame,
                 Ok(Ok(None)) => {
                     let _ = send.finish();
                     return Ok(());
                 }
-                Ok(Err(e)) => return Err(e),
-                // Idle pooled stream: wait passively until the client sends the next frame or closes.
-                Err(_) => match read_framed_body_bytes(&mut recv).await {
-                    Ok(Some(body)) => body,
-                    Ok(None) => {
-                        let _ = send.finish();
-                        return Ok(());
+                Ok(Err(e)) => {
+                    if !self.is_peer_admitted(peer) {
+                        let _ = recv.stop(1u32.into());
+                        let _ = send.reset(1u32.into());
+                        self.close_rejected_connection(peer, conn, b"pre-admission frame rejected");
                     }
-                    Err(e) => return Err(e),
-                },
+                    return Err(e);
+                }
+                // Idle pooled stream: wait passively for admitted peers; disconnect idle unadmitted peers.
+                Err(_) => {
+                    if !self.is_peer_admitted(peer) {
+                        let _ = recv.stop(1u32.into());
+                        let _ = send.reset(1u32.into());
+                        self.close_rejected_connection(
+                            peer,
+                            conn,
+                            b"pre-admission stream timed out",
+                        );
+                        return Err(TransportError::Timeout {
+                            op: "pre-admission request",
+                            after: timeout,
+                        });
+                    }
+                    match read_inbound_frame_bytes(&mut recv, peer, gate).await {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => {
+                            let _ = send.finish();
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            if !self.is_peer_admitted(peer) {
+                                let _ = recv.stop(1u32.into());
+                                let _ = send.reset(1u32.into());
+                                self.close_rejected_connection(
+                                    peer,
+                                    conn,
+                                    b"pre-admission frame rejected",
+                                );
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
             };
             self.bytes_received
                 .fetch_add((LEN_PREFIX_BYTES + body.len()) as u64, Ordering::Relaxed);
 
-            let response = match decode_frame_body_bytes(body) {
+            let response = match decode_frame_body_bytes_with_limit(body, max_frame_len) {
                 Ok(request) => tokio::time::timeout(
                     self.cfg.handler_timeout.max(timeout),
                     self.handler.handle(peer, request),
@@ -397,6 +514,17 @@ impl QuicTransport {
         cfg: TransportConfig,
         handler: Arc<dyn RequestHandler>,
     ) -> TransportResult<Self> {
+        Self::bind_with_admission_gate(listen, cfg, handler, None)
+    }
+
+    /// Bind a UDP socket with an optional pre-admission peer gate applied before
+    /// allocating or deserializing inbound request frames.
+    pub fn bind_with_admission_gate(
+        listen: SocketAddr,
+        cfg: TransportConfig,
+        handler: Arc<dyn RequestHandler>,
+        admission_gate: Option<AdmissionGate>,
+    ) -> TransportResult<Self> {
         let identity = build_identity(&cfg)?;
         let bind_err = |e: std::io::Error| TransportError::Bind(e.to_string());
         let (udp, _sock_stats) = socket::bind_tuned_udp_socket(
@@ -434,6 +562,7 @@ impl QuicTransport {
             pool: Mutex::new(HashMap::new()),
             departed: Mutex::new(HashSet::new()),
             handler,
+            admission_gate,
             bytes_sent: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
             reused_streams: AtomicU64::new(0),
