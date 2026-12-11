@@ -1855,15 +1855,23 @@ async fn test_credentials_reveal_and_rotate_reject_cleartext_non_loopback_unless
     headers.insert(axum::http::header::HOST, "192.168.1.10:8787".parse().unwrap());
     headers.insert("x-harmony-action", "rotate-token".parse().unwrap());
 
-    let remote_peer = ConnectInfo("192.168.1.44:54321".parse::<SocketAddr>().unwrap());
-    let loopback_peer = ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap());
-    let v4_mapped_loopback =
-        ConnectInfo("[::ffff:127.0.0.1]:54321".parse::<SocketAddr>().unwrap());
+    let remote_peer = axum::Extension(ConnectInfo(
+        "192.168.1.44:54321".parse::<SocketAddr>().unwrap(),
+    ));
+    let loopback_peer = axum::Extension(ConnectInfo(
+        "127.0.0.1:54321".parse::<SocketAddr>().unwrap(),
+    ));
+    let v4_mapped_loopback = axum::Extension(ConnectInfo(
+        "[::ffff:127.0.0.1]:54321".parse::<SocketAddr>().unwrap(),
+    ));
 
     // 1. Cleartext non-loopback peer -> 403 Forbidden for both reveal and rotate.
-    let reveal_remote =
-        post_credentials_reveal(State(base_state.clone()), Some(remote_peer), headers.clone())
-            .await;
+    let reveal_remote = post_credentials_reveal(
+        State(base_state.clone()),
+        Some(remote_peer),
+        headers.clone(),
+    )
+    .await;
     assert_eq!(reveal_remote.status(), StatusCode::FORBIDDEN);
     let reveal_body = response_json(reveal_remote).await;
     assert_eq!(
@@ -1901,9 +1909,12 @@ async fn test_credentials_reveal_and_rotate_reject_cleartext_non_loopback_unless
 
     // 4. Non-loopback peer with TLS enabled -> 200 OK with https:// gateway_url.
     let tls_state = base_state.clone().with_http_security(true, false);
-    let reveal_tls =
-        post_credentials_reveal(State(tls_state.clone()), Some(remote_peer), headers.clone())
-            .await;
+    let reveal_tls = post_credentials_reveal(
+        State(tls_state.clone()),
+        Some(remote_peer),
+        headers.clone(),
+    )
+    .await;
     assert_eq!(reveal_tls.status(), StatusCode::OK);
     let tls_json = response_json(reveal_tls).await;
     assert_eq!(tls_json["gateway_url"], "https://127.0.0.1:8787");

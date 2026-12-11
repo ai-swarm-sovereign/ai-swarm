@@ -30,6 +30,7 @@ use crate::rlm_planner::DEFAULT_SCRIPT;
 use a2a::A2aTaskStore;
 use anyhow::{bail, Result};
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use axum::Router;
 use cache::{CacheHitKind, ExactResponseCache, SemanticResponseCache, SingleflightCoalescer};
 use chat::chat_completions;
@@ -582,29 +583,6 @@ impl HttpApiState {
     }
 }
 
-struct NoDelayTcpListener(tokio::net::TcpListener);
-
-impl axum::serve::Listener for NoDelayTcpListener {
-    type Io = tokio::net::TcpStream;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            match self.0.accept().await {
-                Ok((stream, addr)) => {
-                    let _ = stream.set_nodelay(true);
-                    return (stream, addr);
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
-            }
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.0.local_addr()
-    }
-}
-
 fn build_http_router(state: HttpApiState) -> Router {
     Router::new()
         .route("/", get(root))
@@ -661,13 +639,16 @@ async fn serve_http_listener(
 
     if let Some(tls_cfg) = tls {
         let tls_listener = match tls::TlsTcpListener::new(listener, tls_cfg) {
-            Ok(l) => l,
+            Ok(l) => l.tap_io(|_| {}),
             Err(e) => {
                 warn!(?listen_addr, error = %e, "HTTPS API listener setup failed");
                 return;
             }
         };
-        info!(?listen_addr, "HTTPS API listening (rustls + TCP_NODELAY enabled)");
+        info!(
+            ?listen_addr,
+            "HTTPS API listening (rustls + TCP_NODELAY enabled)"
+        );
         let server = axum::serve(tls_listener, app).with_graceful_shutdown(async move {
             let _ = shutdown.changed().await;
         });
@@ -675,11 +656,13 @@ async fn serve_http_listener(
             warn!(error = %e, "HTTPS API server stopped with an error");
         }
     } else {
+        let tcp_listener = listener.tap_io(|stream: &mut tokio::net::TcpStream| {
+            let _ = stream.set_nodelay(true);
+        });
         info!(?listen_addr, "HTTP API listening (TCP_NODELAY enabled)");
-        let server =
-            axum::serve(NoDelayTcpListener(listener), app).with_graceful_shutdown(async move {
-                let _ = shutdown.changed().await;
-            });
+        let server = axum::serve(tcp_listener, app).with_graceful_shutdown(async move {
+            let _ = shutdown.changed().await;
+        });
         if let Err(e) = server.await {
             warn!(error = %e, "HTTP API server stopped with an error");
         }

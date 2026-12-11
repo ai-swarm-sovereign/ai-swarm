@@ -11,7 +11,7 @@ use crate::orchestrator::scanner::{
 use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
@@ -71,11 +71,11 @@ fn enforce_credential_transport_security(
 /// creation/rotation window (`Cache-Control: no-store`), or `410 Gone` once acked.
 pub(super) async fn post_credentials_reveal(
     State(state): State<HttpApiState>,
-    connect_info: Option<ConnectInfo<SocketAddr>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
     if let Err(resp) =
-        enforce_credential_transport_security(&state, connect_info.as_ref().map(|c| c.0))
+        enforce_credential_transport_security(&state, connect_info.map(|Extension(c)| c.0))
     {
         return no_store(*resp);
     }
@@ -279,11 +279,11 @@ fn validate_token_rotate_csrf(
 /// and opens the one-time UI reveal window (`Cache-Control: no-store`).
 pub(super) async fn post_token_rotate(
     State(state): State<HttpApiState>,
-    connect_info: Option<ConnectInfo<SocketAddr>>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
     if let Err(resp) =
-        enforce_credential_transport_security(&state, connect_info.as_ref().map(|c| c.0))
+        enforce_credential_transport_security(&state, connect_info.map(|Extension(c)| c.0))
     {
         return no_store(*resp);
     }
