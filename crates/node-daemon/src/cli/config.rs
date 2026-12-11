@@ -1,0 +1,513 @@
+//! Validated runtime [`Config`] and conversion from [`CliArgs`].
+
+use super::{
+    listen_addr_is_local_or_private, CliArgs, CliCommand, LayerSpec, NodeMode, NodeRoleArg,
+};
+use crate::orchestrator::scanner::sanitize_secret_option;
+use protocol::{KvQuantMode, WireDType};
+use std::path::PathBuf;
+use tracing::warn;
+
+/// Validated runtime configuration.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub mode: NodeMode,
+    pub layers: Option<(u16, u16)>,
+    pub listen_addr: String,
+    pub bootstrap_peers: Vec<String>,
+    pub kv_quant: KvQuantMode,
+    pub enable_quantization: bool,
+    pub wire_dtype: WireDType,
+    pub wire_dtype_explicit: bool,
+    pub udp_busy_poll_us: u32,
+    pub quic_timeout_ms: u32,
+    pub stage_timeout_secs: Option<u64>,
+    pub quic_idle_timeout_ms: u32,
+    pub quic_keep_alive_ms: u32,
+    pub specu_draft_k: u32,
+    pub specu_progressive: bool,
+    pub specu_max_lookahead: u32,
+    pub specu_min_draft_prob: f32,
+    pub contribute_ram_gb: Option<f64>,
+    pub contribute_vram_gb: Option<f64>,
+    pub local_runtime_url: Option<String>,
+    pub model_path: Option<PathBuf>,
+    pub candle_model: Option<PathBuf>,
+    pub candle_draft_model: Option<PathBuf>,
+    pub hf_model: Option<String>,
+    pub hf_cache_dir: Option<PathBuf>,
+    pub auto_assign_layers: bool,
+    pub total_layers: Option<u16>,
+    pub lan_discovery: bool,
+    pub layer_mem_mb: u32,
+    pub max_slice_layers: u16,
+    pub ping_interval_ms: u64,
+    pub session_ttl_secs: u64,
+    pub generate_tokens: u32,
+    pub swarm_wait_secs: u64,
+    pub simulate_wan_rtt_ms: u64,
+    pub simulate_wan_jitter_ms: u64,
+    pub knowledge_dir: Option<PathBuf>,
+    pub query: Option<String>,
+    pub rag_top_k: u32,
+    pub rag_route_top_peers: usize,
+    pub rag_contextual_enrichment: bool,
+    pub rag_rerank_top_k: usize,
+    pub rag_max_context_tokens: usize,
+    /// True when `--rag-max-context-tokens` was explicitly supplied on the CLI.
+    pub rag_max_context_tokens_explicit: bool,
+    pub embedding_model: Option<String>,
+    pub draft_model: Option<String>,
+    pub tokenizer_path: Option<PathBuf>,
+    pub audit_rate: f64,
+    pub direct_chaining: bool,
+    pub fused_verify: bool,
+    pub deep_research: bool,
+    pub rlm_context_threshold_chars: usize,
+    pub max_rlm_iterations: u32,
+    pub max_sub_queries: usize,
+    pub rlm_max_concurrency: Option<usize>,
+    pub rlm_script: Option<PathBuf>,
+    pub api_key: Option<String>,
+    pub api_key_was_placeholder: bool,
+    pub initial_credentials_reveal: bool,
+    pub print_token: bool,
+    pub rotate_token: bool,
+    pub rotate_all_secrets: bool,
+    pub export_credentials: Option<PathBuf>,
+    pub rate_limit_rpm: Option<u32>,
+    pub audit_log_path: Option<PathBuf>,
+    pub cluster_secret: Option<String>,
+    pub cluster_secret_was_placeholder: bool,
+    pub cluster_secret_auto_generated: bool,
+    pub cluster_secret_file: Option<PathBuf>,
+    pub allow_unauthenticated_cluster: bool,
+    pub join_uri_parse_error: Option<String>,
+    pub allowed_peers: Vec<String>,
+    pub allowed_peers_file: Option<PathBuf>,
+    pub dns_seed: Vec<String>,
+    /// Maximum cached completions in the gateway BLAKE3 exact-match LRU (`0` disables).
+    pub response_cache_entries: usize,
+    /// Opt-in TurboQuant QJL similarity threshold in `(0.0..=1.0]` (`None` disables).
+    pub semantic_cache_threshold: Option<f32>,
+    /// Hardware-aware Prefill/Decode specialization override (`auto` by default).
+    pub node_role: NodeRoleArg,
+    /// Prompt token threshold for disaggregated P/D prefill (`0` disables).
+    pub prefill_disagg_threshold: u32,
+    /// Directory of locally hosted hot-swappable LoRA / DoRA Safetensors adapters.
+    pub lora_dir: Option<PathBuf>,
+    /// Resident LoRA / DoRA adapter cache capacity in MB.
+    pub lora_cache_mb: u32,
+    /// Confidence threshold in `[0.0..=1.0]` for stage-boundary early exit (`1.0` = disabled).
+    pub early_exit_threshold: f32,
+    /// Minimum risk-adaptive shadow audit probability for high-reputation peers.
+    pub audit_min_sample_rate: f64,
+    /// Prioritize verified contributors ahead of pure consumers under gateway contention.
+    pub contributor_priority: bool,
+    /// Maximum concurrent gateway generations admitted before queuing.
+    pub max_concurrent_generations: usize,
+    /// Enable BLAKE3-verified P2P shard swarming over QUIC prior to HF HTTP fallback.
+    pub p2p_weights: bool,
+    /// Dynamically split the most-loaded worker's layer slice when a `--layers auto` worker joins a 100%-covered cluster.
+    pub rebalance_on_join: bool,
+    /// Persistent state directory (`node-profile.json`).
+    pub data_dir: Option<PathBuf>,
+    /// Optional single-file TLS identity store (`~/.harmony/identity.key`).
+    pub identity_file: Option<PathBuf>,
+    /// Allowlisted model source provider IDs.
+    pub trusted_providers: Vec<String>,
+    /// Run benchmark workflow instead of query/demo serving.
+    pub run_bench: bool,
+    /// Number of prompts for `harmony bench`.
+    pub bench_prompts: u32,
+    /// Max generated tokens for `harmony bench`.
+    pub bench_max_tokens: u32,
+    /// Start the OpenAI-compatible HTTP API.
+    pub serve_http: bool,
+    /// HTTP listen address for the API.
+    pub http_listen_addr: String,
+    /// Auto-open the web dashboard in the default browser once `/healthz` is ready.
+    pub open_dashboard: bool,
+    /// Probe GPUs and localhost runtimes at startup. Always true from the
+    /// CLI; tests switch it off to stay hermetic.
+    pub probe_environment: bool,
+}
+
+impl Config {
+    /// True when this node has no real local model (`--candle-model`, `--hf-model`, `--model-path`, `--local-runtime-url`) and no explicit `--total-layers`.
+    pub fn is_modelless_without_explicit_layers(&self) -> bool {
+        self.candle_model.is_none()
+            && self.hf_model.is_none()
+            && self.model_path.is_none()
+            && self.local_runtime_url.is_none()
+            && self.total_layers.is_none()
+    }
+
+    /// Resolved wire dtype honoring `--wire-dtype`, `HARMONY_WIRE_DTYPE`, and legacy `--enable-quantization=false`.
+    pub fn effective_wire_dtype(&self) -> WireDType {
+        if !self.enable_quantization && !self.wire_dtype_explicit {
+            WireDType::F32
+        } else {
+            self.wire_dtype
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mode: NodeMode::Hybrid,
+            layers: None,
+            listen_addr: "127.0.0.1:0".to_string(),
+            bootstrap_peers: Vec::new(),
+            kv_quant: KvQuantMode::Auto,
+            enable_quantization: true,
+            wire_dtype: WireDType::F16,
+            wire_dtype_explicit: false,
+            udp_busy_poll_us: 50,
+            quic_timeout_ms: 5000,
+            stage_timeout_secs: None,
+            quic_idle_timeout_ms: 1200,
+            quic_keep_alive_ms: 250,
+            specu_draft_k: 5,
+            specu_progressive: true,
+            specu_max_lookahead: 8,
+            specu_min_draft_prob: 0.25,
+            contribute_ram_gb: None,
+            contribute_vram_gb: None,
+            local_runtime_url: None,
+            model_path: None,
+            candle_model: None,
+            candle_draft_model: None,
+            hf_model: None,
+            hf_cache_dir: None,
+            auto_assign_layers: false,
+            total_layers: None,
+            lan_discovery: false,
+            layer_mem_mb: 512,
+            max_slice_layers: 8,
+            ping_interval_ms: 2000,
+            session_ttl_secs: 600,
+            generate_tokens: 32,
+            swarm_wait_secs: 120,
+            simulate_wan_rtt_ms: 0,
+            simulate_wan_jitter_ms: 0,
+            knowledge_dir: None,
+            query: None,
+            rag_top_k: 3,
+            rag_route_top_peers: 3,
+            rag_contextual_enrichment: false,
+            rag_rerank_top_k: 5,
+            rag_max_context_tokens: 1500,
+            rag_max_context_tokens_explicit: false,
+            embedding_model: None,
+            draft_model: None,
+            tokenizer_path: None,
+            audit_rate: 0.05,
+            direct_chaining: true,
+            fused_verify: true,
+            deep_research: false,
+            rlm_context_threshold_chars: 16_000,
+            max_rlm_iterations: 3,
+            max_sub_queries: 16,
+            rlm_max_concurrency: None,
+            rlm_script: None,
+            api_key: None,
+            api_key_was_placeholder: false,
+            initial_credentials_reveal: false,
+            print_token: false,
+            rotate_token: false,
+            rotate_all_secrets: false,
+            export_credentials: None,
+            rate_limit_rpm: None,
+            audit_log_path: None,
+            cluster_secret: None,
+            cluster_secret_was_placeholder: false,
+            cluster_secret_auto_generated: false,
+            cluster_secret_file: None,
+            allow_unauthenticated_cluster: false,
+            join_uri_parse_error: None,
+            allowed_peers: Vec::new(),
+            allowed_peers_file: None,
+            dns_seed: Vec::new(),
+            response_cache_entries: 256,
+            semantic_cache_threshold: None,
+            node_role: NodeRoleArg::Auto,
+            prefill_disagg_threshold: 256,
+            lora_dir: None,
+            lora_cache_mb: 512,
+            early_exit_threshold: 1.0,
+            audit_min_sample_rate: 0.05,
+            contributor_priority: true,
+            max_concurrent_generations: 4,
+            p2p_weights: false,
+            rebalance_on_join: true,
+            data_dir: None,
+            identity_file: None,
+            trusted_providers: vec!["huggingface".to_string()],
+            run_bench: false,
+            bench_prompts: 8,
+            bench_max_tokens: 64,
+            serve_http: false,
+            http_listen_addr: "127.0.0.1:8787".to_string(),
+            open_dashboard: false,
+            probe_environment: true,
+        }
+    }
+}
+
+impl From<CliArgs> for Config {
+    fn from(a: CliArgs) -> Self {
+        let mut mode = a.mode;
+        let mut query = a.query;
+        let mut serve_http = false;
+        let mut http_listen_addr = "127.0.0.1:8787".to_string();
+        let (layers, mut auto_assign_layers) = match a.layers {
+            Some(LayerSpec::Range(s, e)) => (Some((s, e)), a.auto_assign_layers),
+            Some(LayerSpec::Auto) => (None, true),
+            None => (None, a.auto_assign_layers),
+        };
+        let mut run_bench = false;
+        let mut bench_prompts = 8;
+        let mut bench_max_tokens = 64;
+        if let Some(command) = a.command.clone() {
+            match command {
+                CliCommand::Contribute => {
+                    mode = NodeMode::SwarmNode;
+                    if !auto_assign_layers
+                        && layers.is_none()
+                        && (a.candle_model.is_some() || a.hf_model.is_some())
+                    {
+                        auto_assign_layers = true;
+                    }
+                }
+                CliCommand::Chat { prompt } => {
+                    mode = NodeMode::Client;
+                    if query.is_none() {
+                        query = prompt;
+                    }
+                }
+                CliCommand::Serve {
+                    http_listen_addr: addr,
+                } => {
+                    serve_http = true;
+                    http_listen_addr = addr;
+                }
+                CliCommand::Bench {
+                    prompts,
+                    max_tokens,
+                } => {
+                    mode = NodeMode::Client;
+                    run_bench = true;
+                    bench_prompts = prompts;
+                    bench_max_tokens = max_tokens;
+                }
+                CliCommand::Scan { .. } | CliCommand::Setup { .. } => {}
+            }
+        }
+        if !auto_assign_layers
+            && layers.is_none()
+            && mode == NodeMode::SwarmNode
+            && (a.candle_model.is_some() || a.hf_model.is_some())
+        {
+            auto_assign_layers = true;
+        }
+        let lan_discovery = if a.no_lan_discovery {
+            false
+        } else if a.lan_discovery {
+            true
+        } else {
+            listen_addr_is_local_or_private(&a.listen_addr)
+        };
+        let (rag_max_context_tokens, rag_max_context_tokens_explicit) =
+            match a.rag_max_context_tokens {
+                Some(v) => (v, true),
+                None => (1500, false),
+            };
+        let (wire_dtype, wire_dtype_explicit) = if let Some(arg) = a.wire_dtype {
+            (WireDType::from(arg), true)
+        } else if let Some(env_wd) = std::env::var("HARMONY_WIRE_DTYPE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .and_then(|v| v.parse::<WireDType>().ok())
+        {
+            (env_wd, true)
+        } else if !a.enable_quantization {
+            (WireDType::F32, false)
+        } else {
+            (WireDType::F16, false)
+        };
+        let udp_busy_poll_us = a
+            .udp_busy_poll_us
+            .or_else(|| {
+                std::env::var("HARMONY_UDP_BUSY_POLL_US")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            })
+            .unwrap_or(50);
+        let (api_key, api_key_was_placeholder) =
+            sanitize_secret_option(a.api_key.or_else(|| std::env::var("HARMONY_API_KEY").ok()));
+        if api_key_was_placeholder {
+            warn!(
+                "ignoring placeholder HARMONY_API_KEY / --api-key value; a fresh 256-bit CSPRNG token will be generated"
+            );
+        }
+        let (mut cluster_secret, mut cluster_secret_was_placeholder) = sanitize_secret_option(
+            a.cluster_secret
+                .or_else(|| std::env::var("HARMONY_CLUSTER_SECRET").ok()),
+        );
+        if cluster_secret_was_placeholder {
+            warn!(
+                "ignoring placeholder HARMONY_CLUSTER_SECRET / --cluster-secret value; a fresh 256-bit CSPRNG cluster secret will be generated"
+            );
+        }
+        let mut bootstrap_peers = a.bootstrap_peers;
+        let mut join_uri_parse_error = None;
+        if let Some(raw_join) = a.join.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match super::swarm_config::parse_swarm_uri(raw_join) {
+                Ok(parsed) => {
+                    let target = parsed.to_bootstrap_peer();
+                    if !bootstrap_peers.contains(&target) {
+                        bootstrap_peers.push(target);
+                    }
+                    if cluster_secret.is_none() {
+                        cluster_secret = Some(parsed.token);
+                        cluster_secret_was_placeholder = false;
+                    }
+                }
+                Err(err) => {
+                    join_uri_parse_error = Some(format!("invalid --join URI: {err:#}"));
+                }
+            }
+        }
+        Self {
+            mode,
+            layers,
+            listen_addr: a.listen_addr,
+            bootstrap_peers,
+            kv_quant: a.kv_quant,
+            enable_quantization: a.enable_quantization,
+            wire_dtype,
+            wire_dtype_explicit,
+            udp_busy_poll_us,
+            quic_timeout_ms: a.quic_timeout_ms,
+            stage_timeout_secs: a.stage_timeout_secs.or_else(|| {
+                std::env::var("HARMONY_STAGE_TIMEOUT_SECS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|&v| v >= 1)
+            }),
+            quic_idle_timeout_ms: a.quic_idle_timeout_ms,
+            quic_keep_alive_ms: a.quic_keep_alive_ms,
+            specu_draft_k: a.specu_draft_k,
+            specu_progressive: a.specu_progressive,
+            specu_max_lookahead: a.specu_max_lookahead,
+            specu_min_draft_prob: a.specu_min_draft_prob,
+            contribute_ram_gb: a.contribute_ram_gb,
+            contribute_vram_gb: a.contribute_vram_gb,
+            local_runtime_url: a.local_runtime_url,
+            model_path: a.model_path,
+            candle_model: a.candle_model,
+            candle_draft_model: a.candle_draft_model,
+            hf_model: a.hf_model,
+            hf_cache_dir: a.hf_cache_dir,
+            auto_assign_layers,
+            total_layers: a.total_layers,
+            lan_discovery,
+            layer_mem_mb: a.layer_mem_mb,
+            max_slice_layers: a.max_slice_layers,
+            ping_interval_ms: a.ping_interval_ms,
+            session_ttl_secs: a.session_ttl_secs,
+            generate_tokens: a.generate_tokens,
+            swarm_wait_secs: a.swarm_wait_secs,
+            simulate_wan_rtt_ms: a.simulate_wan_rtt_ms,
+            simulate_wan_jitter_ms: a.simulate_wan_jitter_ms,
+            knowledge_dir: a.knowledge_dir,
+            query,
+            rag_top_k: a.rag_top_k,
+            rag_route_top_peers: a.rag_route_top_peers,
+            rag_contextual_enrichment: a.rag_contextual_enrichment,
+            rag_rerank_top_k: a.rag_rerank_top_k,
+            rag_max_context_tokens,
+            rag_max_context_tokens_explicit,
+            embedding_model: a.embedding_model,
+            draft_model: a.draft_model,
+            tokenizer_path: a.tokenizer_path,
+            audit_rate: a.audit_rate,
+            direct_chaining: a.direct_chaining,
+            fused_verify: a.fused_verify,
+            deep_research: a.deep_research,
+            rlm_context_threshold_chars: a.rlm_context_threshold_chars,
+            max_rlm_iterations: a.max_rlm_iterations,
+            max_sub_queries: a.max_sub_queries,
+            rlm_max_concurrency: a.rlm_max_concurrency,
+            rlm_script: a.rlm_script,
+            api_key,
+            api_key_was_placeholder,
+            initial_credentials_reveal: false,
+            print_token: a.print_token,
+            rotate_token: a.rotate_token,
+            rotate_all_secrets: a.rotate_all_secrets,
+            export_credentials: a.export_credentials,
+            rate_limit_rpm: a.rate_limit_rpm,
+            audit_log_path: a.audit_log_path,
+            cluster_secret,
+            cluster_secret_was_placeholder,
+            cluster_secret_auto_generated: false,
+            cluster_secret_file: a.cluster_secret_file.or_else(|| {
+                std::env::var("HARMONY_CLUSTER_SECRET_FILE")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            }),
+            allow_unauthenticated_cluster: a.allow_unauthenticated_cluster,
+            join_uri_parse_error,
+            allowed_peers: a.allowed_peers,
+            allowed_peers_file: a.allowed_peers_file.or_else(|| {
+                std::env::var("HARMONY_ALLOWED_PEERS_FILE")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            }),
+            dns_seed: if !a.dns_seed.is_empty() {
+                a.dns_seed
+            } else {
+                std::env::var("HARMONY_DNS_SEEDS")
+                    .ok()
+                    .map(|raw| {
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
+            response_cache_entries: a.response_cache_entries,
+            semantic_cache_threshold: a.semantic_cache_threshold,
+            node_role: a.node_role,
+            prefill_disagg_threshold: a.prefill_disagg_threshold,
+            lora_dir: a.lora_dir,
+            lora_cache_mb: a.lora_cache_mb,
+            early_exit_threshold: a.early_exit_threshold,
+            audit_min_sample_rate: a.audit_min_sample_rate,
+            contributor_priority: a.contributor_priority,
+            max_concurrent_generations: a.max_concurrent_generations,
+            p2p_weights: a.p2p_weights,
+            rebalance_on_join: a.rebalance_on_join,
+            data_dir: a.data_dir,
+            identity_file: None,
+            trusted_providers: a.trusted_providers,
+            run_bench,
+            bench_prompts,
+            bench_max_tokens,
+            serve_http,
+            http_listen_addr,
+            open_dashboard: a.open,
+            probe_environment: true,
+        }
+    }
+}
