@@ -227,3 +227,68 @@ fn test_dequantize_and_audit_support_bf16_and_int8_per_token() {
     let bad_i8 = TensorPayload::new(vec![1, 2, 128], DataType::Int8PerToken, vec![0u8; 4]);
     assert!(ActivationQuantizer::dequantize_payload(&bad_i8).is_err());
 }
+
+#[test]
+fn test_dequantize_hadamard_int4_rejects_overflow_and_truncated_payloads_before_allocation() {
+    // 1. Massive shape with tiny payload/scales must fail validation BEFORE allocating rows * p floats.
+    let mut huge_shape_oom = TensorPayload::new(
+        vec![1, 1_000_000, 4096],
+        DataType::HadamardInt4 { block_size: 64 },
+        vec![0u8; 4],
+    );
+    huge_shape_oom.scale_factors = Some(vec![1.0]);
+    assert!(ActivationQuantizer::dequantize_payload(&huge_shape_oom).is_err());
+
+    // 2. Shape element count overflow (u32::MAX * u32::MAX * 4 overflows usize)
+    let mut shape_overflow = TensorPayload::new(
+        vec![u32::MAX, u32::MAX, 4],
+        DataType::HadamardInt4 { block_size: 64 },
+        vec![0u8; 4],
+    );
+    shape_overflow.scale_factors = Some(vec![1.0]);
+    assert!(ActivationQuantizer::dequantize_payload(&shape_overflow).is_err());
+
+    // 3. Huge row_dim with tiny payload must fail before next_power_of_two / allocation
+    let mut huge_row_dim = TensorPayload::new(
+        vec![1, 1, u32::MAX],
+        DataType::HadamardInt4 { block_size: 64 },
+        vec![0u8; 4],
+    );
+    huge_row_dim.scale_factors = Some(vec![1.0]);
+    assert!(ActivationQuantizer::dequantize_payload(&huge_row_dim).is_err());
+
+    // 4. Truncated packed data for valid scales (shape [1, 2, 128] expects 128 packed bytes, 4 scales)
+    let mut truncated_data = TensorPayload::new(
+        vec![1, 2, 128],
+        DataType::HadamardInt4 { block_size: 64 },
+        vec![0u8; 64],
+    );
+    truncated_data.scale_factors = Some(vec![1.0; 4]);
+    assert!(ActivationQuantizer::dequantize_payload(&truncated_data).is_err());
+
+    // 5. Truncated scales for valid packed data
+    let mut truncated_scales = TensorPayload::new(
+        vec![1, 2, 128],
+        DataType::HadamardInt4 { block_size: 64 },
+        vec![0u8; 128],
+    );
+    truncated_scales.scale_factors = Some(vec![1.0; 2]);
+    assert!(ActivationQuantizer::dequantize_payload(&truncated_scales).is_err());
+
+    // 6. Empty shape with non-empty data or scales is rejected
+    let mut empty_with_garbage = TensorPayload::new(
+        vec![1, 0, 128],
+        DataType::HadamardInt4 { block_size: 64 },
+        vec![0u8; 8],
+    );
+    empty_with_garbage.scale_factors = Some(vec![1.0]);
+    assert!(ActivationQuantizer::dequantize_payload(&empty_with_garbage).is_err());
+
+    // 7. Non-power-of-two row_dim round-trips validly while mismatched lengths still reject
+    let q = ActivationQuantizer::new(64);
+    let non_pow2 = TensorPayload::from_f32(vec![1, 2, 5], &[0.1; 10]);
+    let packed = q.quantize_payload_hadamard_int4(&non_pow2).unwrap();
+    assert_eq!(packed.data.len(), 8); // 2 * padded(5=8) = 16 nibbles -> 8 bytes
+    let restored = ActivationQuantizer::dequantize_payload(&packed).unwrap();
+    assert_eq!(restored.to_f32().unwrap().len(), 10);
+}

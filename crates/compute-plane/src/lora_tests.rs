@@ -163,3 +163,56 @@ fn test_lora_linear_delta_matches_closed_form_wx_plus_alpha_over_r_b_ax() {
     assert_eq!(reg.active_adapters().len(), 1);
     assert_eq!(reg.active_adapters()[0].adapter_id, "adapter-b");
 }
+
+#[test]
+fn test_parse_safetensors_slice_rejects_shape_and_offset_overflow() {
+    let device = Device::Cpu;
+    let slice = LayerRange::new(0, 2).unwrap();
+    let make_raw = |header: serde_json::Value, data: &[u8]| -> Vec<u8> {
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + data.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(data);
+        out
+    };
+
+    // 1. Shape element multiplication overflow: (1 << 62) * 4 == 0 mod 2^64
+    let shape_overflow = make_raw(
+        json!({
+            "model.layers.0.self_attn.q_proj.lora_A.weight": {
+                "dtype": "F32",
+                "shape": [4_611_686_018_427_387_904u64, 4u64],
+                "data_offsets": [0u64, 0u64]
+            }
+        }),
+        &[],
+    );
+    assert!(parse_safetensors_slice(&shape_overflow, slice, &device).is_err());
+
+    // 2. elements * width overflow: (1 << 62) * 4 == 0 mod 2^64
+    let width_overflow = make_raw(
+        json!({
+            "model.layers.0.self_attn.q_proj.lora_A.weight": {
+                "dtype": "F32",
+                "shape": [4_611_686_018_427_387_904u64],
+                "data_offsets": [0u64, 0u64]
+            }
+        }),
+        &[],
+    );
+    assert!(parse_safetensors_slice(&width_overflow, slice, &device).is_err());
+
+    // 3. data_offsets u64 addition wraparound (data_start + u64::MAX would wrap)
+    let offset_overflow = make_raw(
+        json!({
+            "model.layers.0.self_attn.q_proj.lora_A.weight": {
+                "dtype": "F32",
+                "shape": [1u64],
+                "data_offsets": [u64::MAX - 3, u64::MAX]
+            }
+        }),
+        &[0u8; 4],
+    );
+    assert!(parse_safetensors_slice(&offset_overflow, slice, &device).is_err());
+}

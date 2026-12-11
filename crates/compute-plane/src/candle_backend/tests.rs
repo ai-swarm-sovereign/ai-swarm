@@ -674,6 +674,31 @@ fn corrupt_safetensors_files_are_rejected_not_trusted() {
     let p = dir.join("d.safetensors");
     std::fs::write(&p, u64::MAX.to_le_bytes()).unwrap();
     assert!(SafetensorsWeights::open(&p).is_err());
+    // Shape element product wraps u64 to 0 in release: (1 << 62) * 4 == 0 mod 2^64.
+    let p = write(
+        "e_shape_overflow.safetensors",
+        r#"{"w":{"dtype":"F32","shape":[4611686018427387904,4],"data_offsets":[0,0]}}"#,
+        &[],
+    );
+    assert!(SafetensorsWeights::open(&p).is_err());
+    // elements * width wraps u64 to 0 in release: (1 << 62) * 4 == 0 mod 2^64.
+    let p = write(
+        "f_width_overflow.safetensors",
+        r#"{"w":{"dtype":"F32","shape":[4611686018427387904],"data_offsets":[0,0]}}"#,
+        &[],
+    );
+    assert!(SafetensorsWeights::open(&p).is_err());
+    // data_offsets u64 wraparound (data_start + offset overflows u64).
+    let p = write(
+        "g_offset_overflow.safetensors",
+        &format!(
+            r#"{{"w":{{"dtype":"F32","shape":[1],"data_offsets":[{},{}]}}}}"#,
+            u64::MAX - 3,
+            u64::MAX
+        ),
+        &[0; 4],
+    );
+    assert!(SafetensorsWeights::open(&p).is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
 

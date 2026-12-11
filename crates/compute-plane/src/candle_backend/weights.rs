@@ -298,19 +298,25 @@ impl SafetensorsWeights {
         let mut len_bytes = [0u8; 8];
         file.read_exact(&mut len_bytes)?;
         let header_len = u64::from_le_bytes(len_bytes);
-        if header_len > MAX_HEADER_BYTES || 8 + header_len > file_len {
+        let Some(data_start) = 8u64.checked_add(header_len) else {
+            return Err(weights_err(format!(
+                "implausible header length {header_len}"
+            )));
+        };
+        if header_len > MAX_HEADER_BYTES || data_start > file_len {
             return Err(weights_err(format!(
                 "implausible header length {header_len}"
             )));
         }
-        let mut header = vec![0u8; header_len as usize];
+        let header_len_usize = usize::try_from(header_len)
+            .map_err(|_| weights_err(format!("implausible header length {header_len}")))?;
+        let mut header = vec![0u8; header_len_usize];
         file.read_exact(&mut header)?;
         let json: serde_json::Value = serde_json::from_slice(&header)
             .map_err(|e| weights_err(format!("bad safetensors header: {e}")))?;
         let object = json
             .as_object()
             .ok_or_else(|| weights_err("header is not an object".into()))?;
-        let data_start = 8 + header_len;
         for (name, info) in object.iter().filter(|(k, _)| *k != "__metadata__") {
             let (dtype, width) = match info["dtype"].as_str() {
                 Some("F32") => (DType::F32, 4u64),
@@ -326,7 +332,7 @@ impl SafetensorsWeights {
                 .as_array()
                 .ok_or_else(|| weights_err(format!("tensor {name} has no shape")))?
                 .iter()
-                .map(|d| d.as_u64().map(|d| d as usize))
+                .map(|d| d.as_u64().and_then(|d| usize::try_from(d).ok()))
                 .collect::<Option<_>>()
                 .ok_or_else(|| weights_err(format!("tensor {name} has a bad shape")))?;
             let offsets = info["data_offsets"]
@@ -334,9 +340,26 @@ impl SafetensorsWeights {
                 .filter(|o| o.len() == 2)
                 .and_then(|o| Some((o[0].as_u64()?, o[1].as_u64()?)))
                 .ok_or_else(|| weights_err(format!("tensor {name} has bad data_offsets")))?;
-            let elements: u64 = shape.iter().map(|&d| d as u64).product();
-            let (start, end) = (data_start + offsets.0, data_start + offsets.1);
-            if offsets.1 < offsets.0 || end > file_len || end - start != elements * width {
+            let elements = shape
+                .iter()
+                .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
+                .ok_or_else(|| {
+                    weights_err(format!("tensor {name} shape element count overflow"))
+                })?;
+            let expected_bytes = elements
+                .checked_mul(width)
+                .ok_or_else(|| weights_err(format!("tensor {name} byte size overflow")))?;
+            let start = data_start
+                .checked_add(offsets.0)
+                .ok_or_else(|| weights_err(format!("tensor {name} start offset overflow")))?;
+            let end = data_start
+                .checked_add(offsets.1)
+                .ok_or_else(|| weights_err(format!("tensor {name} end offset overflow")))?;
+            if offsets.1 < offsets.0
+                || end > file_len
+                || usize::try_from(end).is_err()
+                || end - start != expected_bytes
+            {
                 return Err(weights_err(format!(
                     "tensor {name} has inconsistent size or offsets"
                 )));

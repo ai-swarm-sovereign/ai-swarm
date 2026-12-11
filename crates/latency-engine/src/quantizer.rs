@@ -209,13 +209,24 @@ impl ActivationQuantizer {
     /// Expand `Fp16`, `Int8`, or `HadamardInt4` payloads back to `Fp32`. `Fp32`
     /// payloads pass through unchanged.
     pub fn dequantize_payload(payload: &TensorPayload) -> Result<TensorPayload> {
+        let checked_total_elements = |shape: &[u32]| -> Result<usize> {
+            shape
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))
+                .ok_or_else(|| {
+                    LatencyError::QuantizationError(format!(
+                        "shape {shape:?} element count overflow"
+                    ))
+                })
+        };
         let block_size = match payload.dtype {
             DataType::Fp32 => return Ok(payload.clone()),
             DataType::Fp16 => {
+                let total = checked_total_elements(&payload.shape)?;
                 let values = payload
                     .to_f16_as_f32()
                     .map_err(|e| LatencyError::QuantizationError(e.to_string()))?;
-                if values.len() != payload.total_elements() {
+                if values.len() != total {
                     return Err(LatencyError::QuantizationError(format!(
                         "Fp16 shape {:?} does not match {} values",
                         payload.shape,
@@ -226,10 +237,11 @@ impl ActivationQuantizer {
                     .with_sequence_offset(payload.sequence_offset));
             }
             DataType::Bf16 => {
+                let total = checked_total_elements(&payload.shape)?;
                 let values = payload
                     .to_bf16_as_f32()
                     .map_err(|e| LatencyError::QuantizationError(e.to_string()))?;
-                if values.len() != payload.total_elements() {
+                if values.len() != total {
                     return Err(LatencyError::QuantizationError(format!(
                         "Bf16 shape {:?} does not match {} values",
                         payload.shape,
@@ -240,10 +252,11 @@ impl ActivationQuantizer {
                     .with_sequence_offset(payload.sequence_offset));
             }
             DataType::Int8PerToken => {
+                let total = checked_total_elements(&payload.shape)?;
                 let values = payload
                     .to_int8_per_token_as_f32()
                     .map_err(|e| LatencyError::QuantizationError(e.to_string()))?;
-                if values.len() != payload.total_elements() {
+                if values.len() != total {
                     return Err(LatencyError::QuantizationError(format!(
                         "Int8PerToken shape {:?} does not match {} values",
                         payload.shape,
@@ -257,8 +270,16 @@ impl ActivationQuantizer {
                 let scales = payload.scale_factors.as_deref().ok_or_else(|| {
                     LatencyError::QuantizationError("HadamardInt4 payload missing scales".into())
                 })?;
-                let total = payload.total_elements();
+                let total = checked_total_elements(&payload.shape)?;
                 if total == 0 {
+                    if !payload.data.is_empty() || !scales.is_empty() {
+                        return Err(LatencyError::QuantizationError(format!(
+                            "empty HadamardInt4 shape {:?} has non-empty data ({} bytes) or scales ({})",
+                            payload.shape,
+                            payload.data.len(),
+                            scales.len()
+                        )));
+                    }
                     return Ok(TensorPayload::new(
                         payload.shape.clone(),
                         DataType::Fp32,
@@ -267,7 +288,39 @@ impl ActivationQuantizer {
                     .with_sequence_offset(payload.sequence_offset));
                 }
                 let row_dim = payload.shape.last().copied().unwrap_or(1).max(1) as usize;
+                if !total.is_multiple_of(row_dim) {
+                    return Err(LatencyError::QuantizationError(format!(
+                        "HadamardInt4 total elements {total} is not divisible by row_dim {row_dim}"
+                    )));
+                }
                 let rows = total / row_dim;
+                let p = row_dim.max(4).checked_next_power_of_two().ok_or_else(|| {
+                    LatencyError::QuantizationError(format!(
+                        "HadamardInt4 row_dim {row_dim} exceeds power-of-two range"
+                    ))
+                })?;
+                let total_rot = rows.checked_mul(p).ok_or_else(|| {
+                    LatencyError::QuantizationError(
+                        "HadamardInt4 rotated element count overflow".into(),
+                    )
+                })?;
+                let effective_block_size = (block_size as usize).clamp(16.min(p), p);
+                let expected_packed_bytes = total_rot.div_ceil(2);
+                let expected_scales = total_rot.div_ceil(effective_block_size);
+                if payload.data.len() != expected_packed_bytes {
+                    return Err(LatencyError::QuantizationError(format!(
+                        "HadamardInt4 payload length {} does not match expected {expected_packed_bytes} for shape {:?}",
+                        payload.data.len(),
+                        payload.shape
+                    )));
+                }
+                if scales.len() != expected_scales {
+                    return Err(LatencyError::QuantizationError(format!(
+                        "HadamardInt4 scale count {} does not match expected {expected_scales} for shape {:?} (block_size={effective_block_size})",
+                        scales.len(),
+                        payload.shape
+                    )));
+                }
                 let values = protocol::turboquant::hadamard_int4_dequantize(
                     &payload.data,
                     scales,
@@ -295,7 +348,8 @@ impl ActivationQuantizer {
                 payload.data.len()
             )));
         }
-        if payload.total_elements() != payload.data.len() {
+        let total_elements = checked_total_elements(&payload.shape)?;
+        if total_elements != payload.data.len() {
             return Err(LatencyError::QuantizationError(format!(
                 "shape {:?} does not match {} values",
                 payload.shape,

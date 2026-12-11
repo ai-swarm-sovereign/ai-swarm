@@ -136,19 +136,28 @@ fn parse_safetensors_slice(
         .map_err(|_| CandleError::Weights("invalid safetensors header prefix".into()))?;
     let header_len = u64::from_le_bytes(len_bytes);
     let total_len = bytes.len() as u64;
-    if header_len > MAX_SAFETENSORS_HEADER_BYTES || 8 + header_len > total_len {
+    let Some(data_start_u64) = 8u64.checked_add(header_len) else {
+        return Err(CandleError::Weights(format!(
+            "implausible adapter safetensors header length {header_len}"
+        )));
+    };
+    if header_len > MAX_SAFETENSORS_HEADER_BYTES || data_start_u64 > total_len {
         return Err(CandleError::Weights(format!(
             "implausible adapter safetensors header length {header_len}"
         )));
     }
-    let header_slice = &bytes[8..8 + header_len as usize];
+    let data_start_usize = usize::try_from(data_start_u64).map_err(|_| {
+        CandleError::Weights(format!(
+            "implausible adapter safetensors header length {header_len}"
+        ))
+    })?;
+    let header_slice = &bytes[8..data_start_usize];
     let json: serde_json::Value = serde_json::from_slice(header_slice)
         .map_err(|e| CandleError::Weights(format!("bad adapter safetensors header: {e}")))?;
     let object = json.as_object().ok_or_else(|| {
         CandleError::Weights("adapter safetensors header is not an object".into())
     })?;
 
-    let data_start = 8usize + header_len as usize;
     let mut grouped: GroupedLoraTensors = HashMap::new();
 
     for (name, info) in object.iter().filter(|(k, _)| *k != "__metadata__") {
@@ -159,9 +168,9 @@ fn parse_safetensors_slice(
             continue;
         }
         let (dtype, width) = match info["dtype"].as_str() {
-            Some("F32") => (DType::F32, 4usize),
-            Some("F16") => (DType::F16, 2usize),
-            Some("BF16") => (DType::BF16, 2usize),
+            Some("F32") => (DType::F32, 4u64),
+            Some("F16") => (DType::F16, 2u64),
+            Some("BF16") => (DType::BF16, 2u64),
             other => {
                 return Err(CandleError::Weights(format!(
                     "adapter tensor {name} has unsupported dtype {other:?}"
@@ -172,7 +181,7 @@ fn parse_safetensors_slice(
             .as_array()
             .ok_or_else(|| CandleError::Weights(format!("adapter tensor {name} has no shape")))?
             .iter()
-            .map(|d| d.as_u64().map(|v| v as usize))
+            .map(|d| d.as_u64().and_then(|v| usize::try_from(v).ok()))
             .collect::<Option<_>>()
             .ok_or_else(|| CandleError::Weights(format!("adapter tensor {name} has bad shape")))?;
         let offsets = info["data_offsets"]
@@ -182,14 +191,34 @@ fn parse_safetensors_slice(
             .ok_or_else(|| {
                 CandleError::Weights(format!("adapter tensor {name} has bad data_offsets"))
             })?;
-        let elements: usize = shape.iter().product();
-        let start = data_start.saturating_add(offsets.0 as usize);
-        let end = data_start.saturating_add(offsets.1 as usize);
-        if offsets.1 < offsets.0 || end > bytes.len() || end - start != elements * width {
+        let elements = shape
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
+            .ok_or_else(|| {
+                CandleError::Weights(format!(
+                    "adapter tensor {name} shape element count overflow"
+                ))
+            })?;
+        let expected_bytes = elements.checked_mul(width).ok_or_else(|| {
+            CandleError::Weights(format!("adapter tensor {name} byte size overflow"))
+        })?;
+        let start_u64 = data_start_u64.checked_add(offsets.0).ok_or_else(|| {
+            CandleError::Weights(format!("adapter tensor {name} start offset overflow"))
+        })?;
+        let end_u64 = data_start_u64.checked_add(offsets.1).ok_or_else(|| {
+            CandleError::Weights(format!("adapter tensor {name} end offset overflow"))
+        })?;
+        if offsets.1 < offsets.0 || end_u64 > total_len || end_u64 - start_u64 != expected_bytes {
             return Err(CandleError::Weights(format!(
                 "adapter tensor {name} has inconsistent offsets"
             )));
         }
+        let start = usize::try_from(start_u64).map_err(|_| {
+            CandleError::Weights(format!("adapter tensor {name} start offset out of range"))
+        })?;
+        let end = usize::try_from(end_u64).map_err(|_| {
+            CandleError::Weights(format!("adapter tensor {name} end offset out of range"))
+        })?;
         let tensor = Tensor::from_raw_buffer(&bytes[start..end], dtype, &shape, device)?
             .to_dtype(DType::F32)?;
         let entry = grouped
