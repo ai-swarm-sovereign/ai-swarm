@@ -13,16 +13,18 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::sync::watch;
 use tracing::debug;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const ACK_PROOF_PREFIX: &str = "harmony-ack-v1|";
 const MIN_ALLOWLIST_RELOAD_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Shared-secret cluster admission policy enforced on LAN beacons and `PeerRegister`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Zeroize, ZeroizeOnDrop)]
 pub struct AdmissionConfig {
     /// 32-byte key derived from the cluster secret (or a time-bounded invite key).
     pub secret_key: [u8; 32],
     /// Maximum allowed clock skew for replay-window validation of admission proofs.
+    #[zeroize(skip)]
     pub max_clock_skew: Duration,
 }
 
@@ -329,7 +331,7 @@ impl ControlPlaneNetwork {
             if now / 1000 > exp_sec {
                 return Err("cluster invite token has expired".into());
             }
-            let invite_key = derive_invite_key(&admission.secret_key, exp_sec);
+            let invite_key = Zeroizing::new(derive_invite_key(&admission.secret_key, exp_sec));
             let expected = admission_tag(
                 &invite_key,
                 peer_id,
@@ -369,8 +371,8 @@ impl ControlPlaneNetwork {
             return String::new();
         };
         let ack_key = match invite_exp_sec {
-            Some(exp_sec) => derive_invite_key(&admission.secret_key, exp_sec),
-            None => admission.secret_key,
+            Some(exp_sec) => Zeroizing::new(derive_invite_key(&admission.secret_key, exp_sec)),
+            None => Zeroizing::new(admission.secret_key),
         };
         let tag = admission_ack_tag(
             &ack_key,

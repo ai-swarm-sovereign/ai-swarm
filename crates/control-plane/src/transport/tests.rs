@@ -735,3 +735,41 @@ async fn unadmitted_peer_allows_only_ping_and_register_until_admitted() {
     client.shutdown().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn identity_file_and_identity_dir_create_restricted_secret_files() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "harmony-tls-secret-perms-{}-{nanos}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let id_file = dir.join("single").join("identity.key");
+    let peer_id = crate::load_or_create_identity_file(&id_file).expect("create identity.key");
+    assert_eq!(peer_id.len(), 64);
+    assert!(id_file.is_file());
+    assert!(!id_file.with_file_name("identity.key.part").exists());
+    crate::secret_fs::tests::assert_restricted_file_permissions(&id_file);
+
+    let id_dir = dir.join("dir_store");
+    let transport = QuicTransport::bind(
+        loopback(),
+        TransportConfig {
+            identity_dir: Some(id_dir.clone()),
+            ..TransportConfig::default()
+        },
+        Arc::new(Echo),
+    )
+    .expect("bind with identity_dir");
+    let key_der = id_dir.join("node-identity.key.der");
+    assert!(key_der.is_file());
+    assert!(!id_dir.join("node-identity.key.der.part").exists());
+    crate::secret_fs::tests::assert_restricted_file_permissions(&key_der);
+
+    transport.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

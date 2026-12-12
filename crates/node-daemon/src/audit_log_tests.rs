@@ -61,5 +61,17 @@ async fn spawn_work_receipt_audit_log_appends_jsonl_lines() {
     let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(v["peer_id"], "peer-audit-2");
     assert_eq!(v["verifying_key_hex"], vk_hex);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&log_path)
+            .expect("audit log metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "audit log must have 0600 permissions");
+    }
+
     let _ = std::fs::remove_dir_all(dir);
 }

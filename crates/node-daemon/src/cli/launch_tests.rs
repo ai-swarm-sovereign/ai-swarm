@@ -128,6 +128,17 @@ fn export_credentials_file_writes_env_and_json_formats() {
     assert_eq!(json_val["api_key"], "tok123");
     assert_eq!(json_val["peer_id"], "peer1");
     assert_eq!(json_val["gateway_url"], "http://127.0.0.1:8787");
+    assert!(!dir.join("creds.env.part").exists());
+    assert!(!dir.join("creds.json.part").exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [&env_path, &json_path] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} must have 0600 permissions", path.display());
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

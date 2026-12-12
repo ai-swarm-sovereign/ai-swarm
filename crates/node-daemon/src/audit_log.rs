@@ -57,27 +57,22 @@ pub fn spawn_work_receipt_audit_log(
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Err(e) = tokio::fs::create_dir_all(parent).await {
-                    warn!(path = %path.display(), error = %e, "audit log disabled: could not create directory");
-                    return;
-                }
+        let open_path = path.clone();
+        let file =
+            tokio::task::spawn_blocking(move || control_plane::open_secret_append_file(&open_path))
+                .await;
+        let std_file = match file {
+            Ok(Ok(f)) => f,
+            Ok(Err(e)) => {
+                warn!(path = %path.display(), error = %e, "audit log disabled: could not open restricted file");
+                return;
             }
-        }
-
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await;
-        let mut file = match file {
-            Ok(f) => f,
             Err(e) => {
-                warn!(path = %path.display(), error = %e, "audit log disabled: could not open file");
+                warn!(path = %path.display(), error = %e, "audit log disabled: file open task failed");
                 return;
             }
         };
+        let mut file = tokio::fs::File::from_std(std_file);
 
         loop {
             tokio::select! {

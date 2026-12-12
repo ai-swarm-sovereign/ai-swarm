@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use zeroize::{Zeroize, Zeroizing};
 
 const ALPN: &[u8] = b"harmony/1";
 /// Server name presented on dial; the verifier ignores it (identity is the cert hash).
@@ -177,7 +178,7 @@ pub(super) struct Identity {
 
 fn parse_identity_file_bytes(
     bytes: &[u8],
-) -> Option<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
+) -> Option<(CertificateDer<'static>, Zeroizing<Vec<u8>>)> {
     if bytes.len() < IDENTITY_FILE_MAGIC.len() + 8 {
         return None;
     }
@@ -197,61 +198,55 @@ fn parse_identity_file_bytes(
     if key_len == 0 || bytes.len() != offset.checked_add(key_len)? {
         return None;
     }
-    let key_bytes = bytes[offset..offset + key_len].to_vec();
-    Some((
-        CertificateDer::from(cert_bytes),
-        PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_bytes)),
-    ))
+    let key_bytes = Zeroizing::new(bytes[offset..offset + key_len].to_vec());
+    Some((CertificateDer::from(cert_bytes), key_bytes))
 }
 
-fn load_or_create_identity_file_material(
+fn load_or_create_identity_file_cert_and_key(
     path: &std::path::Path,
-) -> TransportResult<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
+) -> TransportResult<(CertificateDer<'static>, Zeroizing<Vec<u8>>)> {
     if path.is_file() {
-        let bytes = std::fs::read(path).map_err(tls_err)?;
+        let bytes = Zeroizing::new(std::fs::read(path).map_err(tls_err)?);
         if let Some(pair) = parse_identity_file_bytes(&bytes) {
             return Ok(pair);
         }
     }
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(tls_err)?;
-    }
     let generated =
         rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).map_err(tls_err)?;
     let cert = generated.cert.der().clone();
-    let key_der = generated.key_pair.serialize_der();
+    let key_der = Zeroizing::new(generated.key_pair.serialize_der());
     let cert_len = u32::try_from(cert.as_ref().len())
         .map_err(|_| tls_err("generated certificate exceeds u32 length"))?;
     let key_len = u32::try_from(key_der.len())
         .map_err(|_| tls_err("generated private key exceeds u32 length"))?;
 
-    let mut buf =
-        Vec::with_capacity(IDENTITY_FILE_MAGIC.len() + 8 + cert.as_ref().len() + key_der.len());
+    let mut buf = Zeroizing::new(Vec::with_capacity(
+        IDENTITY_FILE_MAGIC.len() + 8 + cert.as_ref().len() + key_der.len(),
+    ));
     buf.extend_from_slice(IDENTITY_FILE_MAGIC);
     buf.extend_from_slice(&cert_len.to_le_bytes());
     buf.extend_from_slice(cert.as_ref());
     buf.extend_from_slice(&key_len.to_le_bytes());
     buf.extend_from_slice(&key_der);
 
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("identity.key");
-    let part_path = path.with_file_name(format!("{file_name}.part"));
-    std::fs::write(&part_path, &buf).map_err(tls_err)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&part_path, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&part_path, path).map_err(tls_err)?;
-    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_der));
+    crate::secret_fs::write_secret_file_atomic(path, &buf).map_err(tls_err)?;
+    buf.zeroize();
+    Ok((cert, key_der))
+}
+
+fn load_or_create_identity_file_material(
+    path: &std::path::Path,
+) -> TransportResult<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
+    let (cert, mut key_der) = load_or_create_identity_file_cert_and_key(path)?;
+    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_der.as_slice().to_vec()));
+    key_der.zeroize();
     Ok((cert, key))
 }
 
 /// Load a persistent single-file TLS identity or create it atomically, returning its [`PeerId`].
 pub fn load_or_create_identity_file(path: &std::path::Path) -> TransportResult<PeerId> {
-    let (cert, _) = load_or_create_identity_file_material(path)?;
+    let (cert, mut key_der) = load_or_create_identity_file_cert_and_key(path)?;
+    key_der.zeroize();
     Ok(peer_id_from_cert(&cert))
 }
 
@@ -266,33 +261,33 @@ fn load_or_create_identity_material(
         let key_path = dir.join("node-identity.key.der");
         if cert_path.is_file() && key_path.is_file() {
             let cert_bytes = std::fs::read(&cert_path).map_err(tls_err)?;
-            let key_bytes = std::fs::read(&key_path).map_err(tls_err)?;
+            let mut key_bytes = Zeroizing::new(std::fs::read(&key_path).map_err(tls_err)?);
             if !cert_bytes.is_empty() && !key_bytes.is_empty() {
                 let cert = CertificateDer::from(cert_bytes);
-                let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_bytes));
+                let key =
+                    PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_bytes.as_slice().to_vec()));
+                key_bytes.zeroize();
                 return Ok((cert, key));
             }
         }
-        std::fs::create_dir_all(dir).map_err(tls_err)?;
+        crate::secret_fs::ensure_secret_parent_dir(dir).map_err(tls_err)?;
         let generated =
             rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).map_err(tls_err)?;
         let cert = generated.cert.der().clone();
-        let key_der = generated.key_pair.serialize_der();
+        let mut key_der = Zeroizing::new(generated.key_pair.serialize_der());
         std::fs::write(&cert_path, cert.as_ref()).map_err(tls_err)?;
-        std::fs::write(&key_path, &key_der).map_err(tls_err)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-        }
-        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_der));
+        crate::secret_fs::write_secret_file_atomic(&key_path, &key_der).map_err(tls_err)?;
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_der.as_slice().to_vec()));
+        key_der.zeroize();
         return Ok((cert, key));
     }
 
     let generated =
         rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()]).map_err(tls_err)?;
     let cert = generated.cert.der().clone();
-    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()));
+    let mut key_der = Zeroizing::new(generated.key_pair.serialize_der());
+    let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key_der.as_slice().to_vec()));
+    key_der.zeroize();
     Ok((cert, key))
 }
 

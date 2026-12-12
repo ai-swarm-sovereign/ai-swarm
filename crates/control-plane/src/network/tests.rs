@@ -1568,3 +1568,20 @@ async fn lan_discovery_with_admission_finds_peers_and_rejects_wrong_secret() {
     b.shutdown().await;
     a.shutdown().await;
 }
+
+#[test]
+fn admission_config_zeroizes_secret_key_on_zeroize_and_drop() {
+    use zeroize::Zeroize;
+
+    let mut cfg = AdmissionConfig::from_secret("super-sensitive-cluster-passphrase");
+    assert_ne!(cfg.secret_key, [0u8; 32]);
+    let expected_skew = cfg.max_clock_skew;
+
+    cfg.zeroize();
+    assert_eq!(cfg.secret_key, [0u8; 32]);
+    assert_eq!(cfg.max_clock_skew, expected_skew);
+
+    // Confirm ZeroizeOnDrop compiles and runs cleanly for AdmissionConfig.
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<AdmissionConfig>();
+}

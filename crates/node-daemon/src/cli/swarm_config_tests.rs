@@ -182,6 +182,13 @@ fn saved_swarm_config_toml_round_trips_and_maps_all_runtime_flags() {
 
     let toml_path = save_swarm_config(&dir, &saved).unwrap();
     assert_eq!(toml_path, dir.join("config.toml"));
+    assert!(!dir.join("config.toml.part").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&toml_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config.toml must have 0600 permissions");
+    }
     let loaded = load_swarm_config(&dir).unwrap().unwrap();
     assert_eq!(loaded, saved);
 

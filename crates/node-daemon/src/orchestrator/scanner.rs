@@ -989,18 +989,18 @@ pub fn mask_secret_last4(secret: &str) -> (String, String) {
 
 /// Generate a fresh 256-bit (32-byte, 64-char hex) bearer token via the OS CSPRNG.
 pub fn generate_api_token() -> Result<String> {
-    let mut raw = [0u8; 32];
-    getrandom::getrandom(&mut raw)
+    let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut *raw)
         .map_err(|e| anyhow!("generating 256-bit API token via OS CSPRNG: {e}"))?;
-    Ok(hex_encode_lower(&raw))
+    Ok(hex_encode_lower(&*raw))
 }
 
 /// Generate a fresh 256-bit (32-byte, 64-char hex) cluster admission secret via the OS CSPRNG.
 pub fn generate_cluster_secret() -> Result<String> {
-    let mut raw = [0u8; 32];
-    getrandom::getrandom(&mut raw)
+    let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(&mut *raw)
         .map_err(|e| anyhow!("generating 256-bit cluster secret via OS CSPRNG: {e}"))?;
-    Ok(hex_encode_lower(&raw))
+    Ok(hex_encode_lower(&*raw))
 }
 
 /// Compare two secret strings in constant time using `subtle::ConstantTimeEq` over SHA-256 digests.
@@ -1013,58 +1013,11 @@ pub fn constant_time_secret_eq(provided: &str, expected: &str) -> bool {
     bool::from(a.ct_eq(&b))
 }
 
-/// Atomically write `content` to `final_path` with `0o600` permissions on Unix.
+/// Atomically write `content` to `final_path` with `0o600` permissions on Unix
+/// and a protected owner + `SYSTEM` + `Administrators` DACL on Windows.
 pub fn write_profile_bytes_restricted(final_path: &Path, content: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-
-    let parent = final_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("creating data directory {}", parent.display()))?;
-
-    let file_name = final_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(NODE_PROFILE_FILENAME);
-    let part_path = final_path.with_file_name(format!("{file_name}.part"));
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&part_path)
-        .with_context(|| format!("creating restricted profile {}", part_path.display()))?;
-    file.write_all(content)
-        .with_context(|| format!("writing temporary profile {}", part_path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("flushing temporary profile {}", part_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&part_path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("setting 0600 permissions on {}", part_path.display()))?;
-    }
-
-    std::fs::rename(&part_path, final_path).with_context(|| {
-        format!(
-            "renaming {} to {}",
-            part_path.display(),
-            final_path.display()
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(final_path, std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("setting 0600 permissions on {}", final_path.display()))?;
-    }
-    Ok(())
+    control_plane::write_secret_file_atomic(final_path, content)
+        .with_context(|| format!("writing restricted secret file {}", final_path.display()))
 }
 
 /// State returned by [`load_or_create_api_token_state`].
@@ -1174,7 +1127,9 @@ pub fn save_api_token_to_profile_with_reveal(
             serde_json::Value::Bool(credentials_revealed),
         );
     }
-    let payload = serde_json::to_vec_pretty(&doc).context("serializing node profile token")?;
+    let payload = zeroize::Zeroizing::new(
+        serde_json::to_vec_pretty(&doc).context("serializing node profile token")?,
+    );
     write_profile_bytes_restricted(&path, &payload)?;
     Ok(path)
 }
@@ -1281,10 +1236,13 @@ pub fn save_cluster_secret_to_profile_with_reveal(
             serde_json::Value::Bool(credentials_revealed),
         );
     }
-    let payload = serde_json::to_vec_pretty(&doc).context("serializing node profile secret")?;
+    let payload = zeroize::Zeroizing::new(
+        serde_json::to_vec_pretty(&doc).context("serializing node profile secret")?,
+    );
     write_profile_bytes_restricted(&path, &payload)?;
     let legacy_path = data_dir.join(crate::cli::swarm_config::CLUSTER_SECRET_FILENAME);
-    write_profile_bytes_restricted(&legacy_path, format!("{trimmed}\n").as_bytes())?;
+    let legacy_bytes = zeroize::Zeroizing::new(format!("{trimmed}\n").into_bytes());
+    write_profile_bytes_restricted(&legacy_path, &legacy_bytes)?;
     Ok(path)
 }
 
@@ -1344,7 +1302,9 @@ pub fn save_node_profile(data_dir: &Path, profile: &NodeProfile) -> Result<PathB
         to_save.credentials_revealed = Some(load_credentials_revealed(data_dir)?);
     }
     let final_path = data_dir.join(NODE_PROFILE_FILENAME);
-    let payload = serde_json::to_vec_pretty(&to_save).context("serializing node profile")?;
+    let payload = zeroize::Zeroizing::new(
+        serde_json::to_vec_pretty(&to_save).context("serializing node profile")?,
+    );
     write_profile_bytes_restricted(&final_path, &payload)?;
     Ok(final_path)
 }

@@ -160,7 +160,7 @@ pub fn export_credentials_file(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let payload: Vec<u8> = if is_json {
+    let payload: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(if is_json {
         serde_json::to_vec_pretty(&serde_json::json!({
             "api_key": api_key,
             "cluster_secret": cluster_secret,
@@ -182,7 +182,7 @@ pub fn export_credentials_file(
             env_text.push_str(&format!("HARMONY_JOIN_URI={uri}\n"));
         }
         env_text.into_bytes()
-    };
+    });
     write_profile_bytes_restricted(path, &payload)
 }
 

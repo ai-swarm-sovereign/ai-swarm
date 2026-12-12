@@ -995,7 +995,7 @@ impl ControlPlaneNetwork {
             if !body.is_empty() {
                 body.push('\n');
             }
-            receipt_key::write_secret_file_atomic(path, body.as_bytes()).map_err(|e| {
+            crate::secret_fs::write_secret_file_atomic(path, body.as_bytes()).map_err(|e| {
                 DiscoveryError::Transport(format!(
                     "persisting revoked peers file {}: {e}",
                     path.display()

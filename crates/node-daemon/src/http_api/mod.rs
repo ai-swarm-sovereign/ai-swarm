@@ -56,6 +56,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
+use zeroize::Zeroizing;
 
 /// Shared gateway runtime state backing the Axum router.
 #[derive(Clone)]
@@ -70,8 +71,8 @@ pub struct HttpApiState {
     model_ids: Vec<String>,
     local_peer_id: String,
     total_layers_hint: Option<u16>,
-    api_key: Arc<std::sync::RwLock<Option<String>>>,
-    cluster_secret: Arc<std::sync::RwLock<Option<String>>>,
+    api_key: Arc<std::sync::RwLock<Option<Zeroizing<String>>>>,
+    cluster_secret: Arc<std::sync::RwLock<Option<Zeroizing<String>>>>,
     pending_ui_reveal: Arc<AtomicBool>,
     rate_limit_rpm: Option<u32>,
     rate_limiter: Arc<Mutex<auth::SlidingWindowRateLimiter>>,
@@ -239,7 +240,7 @@ impl HttpApiState {
             model_ids,
             local_peer_id,
             total_layers_hint,
-            api_key: Arc::new(std::sync::RwLock::new(api_key)),
+            api_key: Arc::new(std::sync::RwLock::new(api_key.map(Zeroizing::new))),
             cluster_secret: Arc::new(std::sync::RwLock::new(None)),
             pending_ui_reveal: Arc::new(AtomicBool::new(false)),
             rate_limit_rpm,
@@ -362,14 +363,14 @@ impl HttpApiState {
         pending_ui_reveal: bool,
     ) -> Self {
         if let Ok(mut guard) = self.cluster_secret.write() {
-            *guard = cluster_secret;
+            *guard = cluster_secret.map(Zeroizing::new);
         }
         self.pending_ui_reveal
             .store(pending_ui_reveal, Ordering::SeqCst);
         self
     }
 
-    pub(super) fn current_api_key(&self) -> Option<String> {
+    pub(super) fn current_api_key(&self) -> Option<Zeroizing<String>> {
         self.api_key
             .read()
             .ok()
@@ -383,11 +384,11 @@ impl HttpApiState {
 
     pub(super) fn set_api_key(&self, new_token: String) {
         if let Ok(mut guard) = self.api_key.write() {
-            *guard = Some(new_token);
+            *guard = Some(Zeroizing::new(new_token));
         }
     }
 
-    pub(super) fn current_cluster_secret(&self) -> Option<String> {
+    pub(super) fn current_cluster_secret(&self) -> Option<Zeroizing<String>> {
         self.cluster_secret
             .read()
             .ok()
@@ -410,12 +411,7 @@ impl HttpApiState {
     }
 
     pub(super) fn build_join_uri(&self) -> Option<String> {
-        let secret = self
-            .cluster_secret
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .filter(|s| !s.trim().is_empty())?;
+        let secret = self.current_cluster_secret()?;
         let addr = self.net.local_addr().ok()?;
         let host = if addr.ip().is_unspecified() {
             detect_primary_lan_ip().to_string()
@@ -427,7 +423,7 @@ impl HttpApiState {
                 peer_id: self.local_peer_id.clone(),
                 host,
                 port: addr.port(),
-                token: secret,
+                token: secret.to_string(),
                 exp: None,
                 sig: None,
             }

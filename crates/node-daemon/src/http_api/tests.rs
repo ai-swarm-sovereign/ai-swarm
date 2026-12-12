@@ -2084,3 +2084,40 @@ async fn failed_auth_throttles_per_socket_ip_even_without_rate_limit_rpm() {
 
     state.net.shutdown().await;
 }
+
+#[tokio::test]
+async fn http_api_state_secret_wrappers_zeroize_and_rotate_cleanly() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<zeroize::Zeroizing<String>>();
+
+    let initial_key =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+    let state = test_state(Some(initial_key.clone()))
+        .await
+        .with_credentials_context(Some("cluster-secret-initial".to_string()), false);
+
+    assert_eq!(
+        state.current_api_key().as_deref().map(String::as_str),
+        Some(initial_key.as_str())
+    );
+    assert_eq!(
+        state
+            .current_cluster_secret()
+            .as_deref()
+            .map(String::as_str),
+        Some("cluster-secret-initial")
+    );
+
+    let rotated_key =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+    state.set_api_key(rotated_key.clone());
+    assert_eq!(
+        state.current_api_key().as_deref().map(String::as_str),
+        Some(rotated_key.as_str())
+    );
+
+    let state = state.with_credentials_context(None, false);
+    assert!(state.current_cluster_secret().is_none());
+
+    state.net.shutdown().await;
+}

@@ -11,6 +11,7 @@ pub mod discovery;
 pub mod network;
 pub mod registry;
 pub mod router;
+pub mod secret_fs;
 pub mod transport;
 
 pub use async_trait::async_trait;
@@ -26,6 +27,7 @@ pub use registry::{
     PlannedSliceSplit, StageHealth, UNHEALTHY_COOLDOWN,
 };
 pub use router::{PipelineRouter, StageAssignment};
+pub use secret_fs::{ensure_secret_parent_dir, open_secret_append_file, write_secret_file_atomic};
 pub use transport::{
     load_or_create_identity_file, QuicTransport, RequestHandler, TransportConfig, TransportError,
 };

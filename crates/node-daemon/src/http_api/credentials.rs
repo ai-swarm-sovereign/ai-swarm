@@ -15,6 +15,7 @@ use axum::{Extension, Json};
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
+use zeroize::Zeroizing;
 
 fn no_store(mut resp: Response) -> Response {
     resp.headers_mut().insert(
@@ -106,10 +107,10 @@ pub(super) async fn post_credentials_reveal(
         (
             StatusCode::OK,
             Json(json!({
-                "api_key": api_key,
+                "api_key": api_key.as_str(),
                 "masked_token": masked_token,
                 "token_last4": token_last4,
-                "cluster_secret": cluster_secret,
+                "cluster_secret": cluster_secret.as_deref().map(String::as_str),
                 "join_uri": join_uri,
                 "peer_id": state.local_peer_id,
                 "gateway_url": gateway_url,
@@ -302,7 +303,7 @@ pub(super) async fn post_token_rotate(
         return no_store(*resp);
     }
     let new_token = match rotate_api_token(&state.data_dir) {
-        Ok((_, token)) => token,
+        Ok((_, token)) => Zeroizing::new(token),
         Err(err) => {
             return no_store(error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -316,7 +317,7 @@ pub(super) async fn post_token_rotate(
             format!("Failed to persist credentials reveal state: {err:#}"),
         ));
     }
-    state.set_api_key(new_token.clone());
+    state.set_api_key((*new_token).clone());
     state.pending_ui_reveal.store(true, Ordering::SeqCst);
 
     let (masked_token, token_last4) = mask_secret_last4(&new_token);
@@ -326,7 +327,7 @@ pub(super) async fn post_token_rotate(
         (
             StatusCode::OK,
             Json(json!({
-                "api_key": new_token,
+                "api_key": new_token.as_str(),
                 "masked_token": masked_token,
                 "token_last4": token_last4,
                 "cluster_secret": null,

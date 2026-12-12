@@ -263,25 +263,8 @@ pub fn probe_available_udp_port(host: IpAddr, start_port: u16, max_offset: u16) 
 }
 
 fn atomic_write_restricted(path: &Path, content: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating directory {}", parent.display()))?;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file.tmp");
-    let part_path = path.with_file_name(format!("{file_name}.part"));
-    std::fs::write(&part_path, content)
-        .with_context(|| format!("writing temporary file {}", part_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&part_path, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&part_path, path)
-        .with_context(|| format!("renaming {} to {}", part_path.display(), path.display()))?;
-    Ok(())
+    control_plane::write_secret_file_atomic(path, content)
+        .with_context(|| format!("writing restricted config {}", path.display()))
 }
 
 /// Load `<data_dir>/cluster.secret` (or `node-profile.json` `cluster_secret`) if present and non-placeholder,
