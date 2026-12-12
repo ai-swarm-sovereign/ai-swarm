@@ -1569,6 +1569,62 @@ async fn lan_discovery_with_admission_finds_peers_and_rejects_wrong_secret() {
     a.shutdown().await;
 }
 
+#[tokio::test]
+async fn lan_discovery_with_rogue_bound_first_still_connects_authenticated_peers() {
+    let port = free_udp_port();
+    let make_cfg = |key: u8| {
+        let mut cfg = fast_cfg();
+        cfg.lan_discovery = true;
+        cfg.lan_discovery_port = port;
+        cfg.lan_discovery_interval = Duration::from_millis(250);
+        cfg.admission = Some(AdmissionConfig {
+            secret_key: [key; 32],
+            max_clock_skew: Duration::from_secs(30),
+        });
+        cfg
+    };
+
+    // Start the rogue node first and yield so it binds the shared UDP discovery
+    // port before either authenticated peer.
+    let rogue = start_with(make_cfg(88)).await;
+    assert!(rogue.local_lan_beacon().is_none());
+    rogue.set_local_capability(capability(
+        rogue.local_peer_id(),
+        LayerRange { start: 0, end: 32 },
+    ));
+    assert!(rogue.local_lan_beacon().is_some());
+    rogue.enable_local_hosting().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let a = start_with(make_cfg(77)).await;
+    let b = start_with(make_cfg(77)).await;
+    a.set_local_capability(capability(
+        a.local_peer_id(),
+        LayerRange { start: 0, end: 16 },
+    ));
+    b.set_local_capability(capability(
+        b.local_peer_id(),
+        LayerRange { start: 16, end: 32 },
+    ));
+    a.enable_local_hosting().unwrap();
+    b.enable_local_hosting().unwrap();
+
+    wait_until(
+        "authenticated LAN peers discover each other even if rogue bound first",
+        || a.route(32).is_ok() && b.route(32).is_ok(),
+    )
+    .await;
+
+    assert!(a.transport().is_connected(b.local_peer_id()));
+    assert!(!a.registry().contains(rogue.local_peer_id()));
+    assert!(!b.registry().contains(rogue.local_peer_id()));
+    assert!(!rogue.registry().contains(a.local_peer_id()));
+
+    rogue.shutdown().await;
+    b.shutdown().await;
+    a.shutdown().await;
+}
+
 #[test]
 fn admission_config_zeroizes_secret_key_on_zeroize_and_drop() {
     use zeroize::Zeroize;

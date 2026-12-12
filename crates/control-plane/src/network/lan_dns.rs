@@ -94,6 +94,13 @@ pub(super) fn bind_lan_socket(port: u16) -> std::io::Result<std::net::UdpSocket>
     Ok(socket.into())
 }
 
+fn bind_loopback_beacon_sender() -> std::io::Result<UdpSocket> {
+    let std_sock = std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    std_sock.set_broadcast(true)?;
+    std_sock.set_nonblocking(true)?;
+    UdpSocket::from_std(std_sock)
+}
+
 /// Summary of an active peer observed on a read-only LAN discovery beacon sweep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanBeaconSummary {
@@ -288,10 +295,8 @@ pub(super) fn build_dns_resolver() -> Result<TokioResolver, String> {
 impl ControlPlaneNetwork {
     pub(super) fn local_lan_beacon(&self) -> Option<LanBeacon> {
         let local = self.local.read().ok()?;
-        let capability = local.capability.as_ref();
-        let vocab_fingerprint = capability
-            .map(|c| c.vocab_fingerprint)
-            .unwrap_or(self.cfg.plan.vocab_fingerprint);
+        let capability = local.capability.as_ref()?;
+        let vocab_fingerprint = capability.vocab_fingerprint;
         let port = self.transport.local_addr().ok()?.port();
         let timestamp_ms = now_unix_ms();
         let nonce = self.nonce.fetch_add(1, Ordering::Relaxed);
@@ -510,6 +515,8 @@ impl ControlPlaneNetwork {
         };
         let broadcast_target =
             SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), net.cfg.lan_discovery_port);
+        let loopback_broadcast_target =
+            SocketAddr::from(([127, 255, 255, 255], net.cfg.lan_discovery_port));
         let loopback_target = SocketAddr::from(([127, 0, 0, 1], net.cfg.lan_discovery_port));
         let mut ticker = tokio::time::interval(
             net.cfg
@@ -522,15 +529,46 @@ impl ControlPlaneNetwork {
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if let Some(beacon) = net.local_lan_beacon() {
-                        let payload = beacon.encode();
-                        if !net.cfg.listen_addr.ip().is_loopback() {
+                    if !net.cfg.listen_addr.ip().is_loopback() {
+                        if let Some(beacon) = net.local_lan_beacon() {
+                            let payload = beacon.encode();
                             if let Err(e) = socket.send_to(payload.as_bytes(), broadcast_target).await {
                                 debug!(error = %e, "LAN beacon send failed");
                             }
                         }
-                        if let Err(e) = socket.send_to(payload.as_bytes(), loopback_target).await {
-                            debug!(error = %e, "LAN loopback beacon send failed");
+                    }
+                    if let Some(beacon) = net.local_lan_beacon() {
+                        // Send loopback beacons from a fresh ephemeral socket so SO_REUSEPORT
+                        // (Linux) distributes packets across listeners instead of pinning all
+                        // nodes onto one 4-tuple hash bucket, and also target 127.255.255.255
+                        // so Winsock (Windows) delivers to every co-located socket rather than
+                        // only the first-bound listener.
+                        match bind_loopback_beacon_sender() {
+                            Ok(sender) => {
+                                let bcast_payload = beacon.encode();
+                                if let Err(e) = sender
+                                    .send_to(bcast_payload.as_bytes(), loopback_broadcast_target)
+                                    .await
+                                {
+                                    debug!(error = %e, "LAN loopback broadcast beacon send failed");
+                                }
+                                if let Some(unicast_beacon) = net.local_lan_beacon() {
+                                    let unicast_payload = unicast_beacon.encode();
+                                    if let Err(e) = sender
+                                        .send_to(unicast_payload.as_bytes(), loopback_target)
+                                        .await
+                                    {
+                                        debug!(error = %e, "LAN loopback beacon send failed");
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                debug!(error = %e, "LAN loopback beacon sender bind failed");
+                                let payload = beacon.encode();
+                                if let Err(err) = socket.send_to(payload.as_bytes(), loopback_target).await {
+                                    debug!(error = %err, "LAN loopback beacon send failed");
+                                }
+                            }
                         }
                     }
                 }
