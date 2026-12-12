@@ -262,6 +262,7 @@ export interface ChatCompletionRequest {
   stream: boolean;
   max_tokens: number;
   repetition_penalty: number;
+  rag?: boolean;
   messages: ChatMessage[];
 }
 

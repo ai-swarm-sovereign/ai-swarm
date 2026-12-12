@@ -631,6 +631,29 @@ ${prevSummary}` },
     getAttachedDocumentIds() {
       return Array.from(this.attachedIds);
     }
+    getAttachedFiles() {
+      return Array.from(this.attachedIds).map((id) => {
+        const doc = this.documentsList.find((d) => d.document_id === id);
+        return {
+          documentId: id,
+          filename: doc?.filename || id,
+          chunks: doc?.chunks,
+          compressedBytes: doc?.compressed_bytes
+        };
+      });
+    }
+    setAttachedDocumentIds(ids) {
+      this.attachedIds.clear();
+      for (const id of ids) {
+        if (id) this.attachedIds.add(id);
+      }
+      this.renderPills();
+      this.options.onDocumentsChanged();
+    }
+    setPinnedOpen(open, mode2) {
+      this.pinnedOpen = open;
+      this.syncVisibility(mode2);
+    }
     getTotalTokens() {
       return this.documentsList.filter((doc) => this.attachedIds.has(doc.document_id)).reduce(
         (sum, doc) => sum + Math.max(Number(doc.chunks || 0) * 120, Math.ceil(Number(doc.compressed_bytes || 0) * 0.75)),
@@ -679,6 +702,14 @@ ${prevSummary}` },
         if (data.deduplicated) this.dedupCount += 1;
         if (data.document_id) this.attachedIds.add(data.document_id);
         this.uploadStatus.textContent = data.deduplicated ? `Deduplicated ${data.filename || file.name} (${data.chunks_indexed ?? 0} chunks)` : `Indexed ${data.filename || file.name} (${data.chunks_indexed ?? 0} chunks)`;
+        if (data.document_id) {
+          this.options.onDocumentAttached?.({
+            documentId: data.document_id,
+            filename: data.filename || file.name,
+            chunks: data.chunks_indexed,
+            sizeBytes: file.size
+          });
+        }
         await this.refreshDocuments(false);
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
@@ -754,6 +785,7 @@ ${prevSummary}` },
             try {
               await apiDeleteDocument(id);
               this.attachedIds.delete(id);
+              this.options.onDocumentDeleted?.(id);
               await this.refreshDocuments(false);
             } catch (err) {
               if (err instanceof ApiError && err.status === 401) {
@@ -770,6 +802,7 @@ ${prevSummary}` },
           else this.attachedIds.add(id);
           this.renderPills();
           this.options.onDocumentsChanged();
+          this.options.onAttachmentsChanged?.(this.getAttachedDocumentIds(), this.getAttachedFiles());
           this.options.onLayoutChange();
         }
       });
@@ -796,6 +829,14 @@ ${prevSummary}` },
             this.contentEl.value = "";
             this.tagsEl.value = "";
             this.modal.hidden = true;
+            if (data.document_id) {
+              this.options.onDocumentAttached?.({
+                documentId: data.document_id,
+                filename: data.filename || filename,
+                chunks: data.chunks_indexed,
+                sizeBytes: content.length
+              });
+            }
             await this.refreshDocuments(false);
           } catch (err) {
             if (err instanceof ApiError && err.status === 401) {
@@ -878,6 +919,1034 @@ ${excerpts.join("\n\n")}
     }
     listEl.appendChild(li);
   }
+
+  // src/console/sessionStorage.ts
+  var SESSIONS_STORAGE_PREFIX = "harmony.console.sessions.v1";
+  var MAX_SESSIONS = 50;
+  var MAX_COMPRESSED_BYTES = 1572864;
+  var SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1e3;
+  var ARCHIVE_MESSAGE_MAX_CHARS = 16384;
+  var ARCHIVE_TRUNCATION_MARKER = "\n...[truncated in archive]";
+  var GZIP_PREFIX = "gz:v1:";
+  var RAW_PREFIX = "raw:v1:";
+  function getOriginScopedSessionKey(baseKey = SESSIONS_STORAGE_PREFIX) {
+    const cleanBase = baseKey.trim() || SESSIONS_STORAGE_PREFIX;
+    if (typeof window === "undefined") {
+      return `${cleanBase}:default`;
+    }
+    const origin = window.location?.origin;
+    if (origin && origin !== "null") {
+      return `${cleanBase}:${origin}`;
+    }
+    const host = window.location?.host;
+    return `${cleanBase}:${host || "local"}`;
+  }
+  function utf8ByteLength(text) {
+    if (typeof TextEncoder !== "undefined") {
+      return new TextEncoder().encode(text).byteLength;
+    }
+    return text.length;
+  }
+  function stripHeavyPayloadsFromText(text) {
+    return String(text || "").replace(
+      /data:[a-zA-Z0-9.+_-]+\/[a-zA-Z0-9.+_-]+;base64,[A-Za-z0-9+/=_-]{32,}/g,
+      "[stripped base64 data]"
+    ).replace(
+      /<untrusted_context>[\s\S]*?<\/untrusted_context>/gi,
+      "[stripped rag context]"
+    );
+  }
+  function compactMessageForPersistence(msg, isActive) {
+    let content = stripHeavyPayloadsFromText(msg.content);
+    if (!isActive && content.length > ARCHIVE_MESSAGE_MAX_CHARS) {
+      const keepLen = Math.max(0, ARCHIVE_MESSAGE_MAX_CHARS - ARCHIVE_TRUNCATION_MARKER.length);
+      content = `${content.slice(0, keepLen)}${ARCHIVE_TRUNCATION_MARKER}`;
+    }
+    return {
+      role: msg.role,
+      content
+    };
+  }
+  function stripAttachmentToMetadata(file) {
+    const clean = {
+      documentId: String(file.documentId),
+      filename: String(file.filename || file.documentId)
+    };
+    if (typeof file.chunks === "number" && Number.isFinite(file.chunks)) {
+      clean.chunks = file.chunks;
+    }
+    if (typeof file.compressedBytes === "number" && Number.isFinite(file.compressedBytes)) {
+      clean.compressedBytes = file.compressedBytes;
+    }
+    if (typeof file.sizeBytes === "number" && Number.isFinite(file.sizeBytes)) {
+      clean.sizeBytes = file.sizeBytes;
+    }
+    return clean;
+  }
+  function stripCitationsToMetadata(citations) {
+    if (!Array.isArray(citations) || citations.length === 0) return void 0;
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const c of citations) {
+      if (!c || typeof c.sourceId !== "string" || !c.sourceId.trim()) continue;
+      const key = `${c.sourceId}|${c.peerId ?? ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(c.peerId ? { sourceId: c.sourceId, peerId: c.peerId } : { sourceId: c.sourceId });
+    }
+    return out.length > 0 ? out : void 0;
+  }
+  function compactSessionForPersistence(session, isActive) {
+    let compactedSummary = stripHeavyPayloadsFromText(session.compactedSummary);
+    if (!isActive && compactedSummary.length > ARCHIVE_MESSAGE_MAX_CHARS) {
+      const keepLen = Math.max(0, ARCHIVE_MESSAGE_MAX_CHARS - ARCHIVE_TRUNCATION_MARKER.length);
+      compactedSummary = `${compactedSummary.slice(0, keepLen)}${ARCHIVE_TRUNCATION_MARKER}`;
+    }
+    const cleanCitations = stripCitationsToMetadata(session.citations);
+    return {
+      id: session.id,
+      title: session.title,
+      mode: session.mode,
+      messages: session.messages.map((m) => compactMessageForPersistence(m, isActive)),
+      attachedFiles: session.attachedFiles.map(stripAttachmentToMetadata),
+      ragDocumentIds: [...session.ragDocumentIds],
+      ...cleanCitations ? { citations: cleanCitations } : {},
+      compactedSummary,
+      compactedTurns: session.compactedTurns,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt
+    };
+  }
+  function pruneExpiredSessions(sessions, nowMs = Date.now(), ttlMs = SESSION_TTL_MS) {
+    return sessions.filter((s) => nowMs - s.updatedAt <= ttlMs);
+  }
+  function enforceMaxSessions(sessions, activeSessionId, maxSessions = MAX_SESSIONS) {
+    if (sessions.length <= maxSessions) return [...sessions];
+    const sorted = [...sessions].sort((a, b) => {
+      if (a.id === activeSessionId) return -1;
+      if (b.id === activeSessionId) return 1;
+      return b.updatedAt - a.updatedAt;
+    });
+    return sorted.slice(0, Math.max(1, maxSessions));
+  }
+  function uint8ToBase64(bytes) {
+    const CHUNK = 32768;
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+    }
+    return btoa(binary);
+  }
+  function base64ToUint8(b64) {
+    const binary = atob(b64);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  }
+  async function readStreamToUint8Array(stream) {
+    const reader = stream.getReader();
+    const chunks = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  }
+  async function encodeSessionPayload(payload, forceRaw = false) {
+    const json = JSON.stringify(payload);
+    if (!forceRaw && typeof CompressionStream === "function") {
+      const input = new TextEncoder().encode(json);
+      const cs = new CompressionStream("gzip");
+      const writer = cs.writable.getWriter();
+      const readPromise = readStreamToUint8Array(cs.readable);
+      readPromise.catch(() => {
+      });
+      await writer.write(input);
+      await writer.close();
+      const compressed = await readPromise;
+      return `${GZIP_PREFIX}${uint8ToBase64(compressed)}`;
+    }
+    return `${RAW_PREFIX}${json}`;
+  }
+  function decodeSessionPayloadSync(raw) {
+    if (!raw || typeof raw !== "string") return null;
+    if (raw.startsWith(GZIP_PREFIX)) return null;
+    const jsonStr = raw.startsWith(RAW_PREFIX) ? raw.slice(RAW_PREFIX.length) : raw;
+    if (!jsonStr.trim().startsWith("{")) return null;
+    try {
+      const parsed = JSON.parse(jsonStr);
+      if (parsed && parsed.version === 1 && Array.isArray(parsed.sessions)) {
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  async function decodeSessionPayload(raw) {
+    if (!raw || typeof raw !== "string") return null;
+    if (raw.startsWith(GZIP_PREFIX)) {
+      if (typeof DecompressionStream !== "function") return null;
+      try {
+        const bytes = base64ToUint8(raw.slice(GZIP_PREFIX.length));
+        const ds = new DecompressionStream("gzip");
+        const writer = ds.writable.getWriter();
+        const readPromise = readStreamToUint8Array(ds.readable);
+        readPromise.catch(() => {
+        });
+        await writer.write(bytes);
+        await writer.close();
+        const decompressed = await readPromise;
+        const json = new TextDecoder().decode(decompressed);
+        const parsed = JSON.parse(json);
+        if (parsed && parsed.version === 1 && Array.isArray(parsed.sessions)) {
+          return parsed;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    }
+    return decodeSessionPayloadSync(raw);
+  }
+  function dropOldestNonActiveSession(sessions, activeSessionId) {
+    let oldestIdx = -1;
+    let oldestTime = Infinity;
+    for (let i = 0; i < sessions.length; i += 1) {
+      const s = sessions[i];
+      if (s.id === activeSessionId) continue;
+      if (s.updatedAt < oldestTime) {
+        oldestTime = s.updatedAt;
+        oldestIdx = i;
+      }
+    }
+    if (oldestIdx < 0) return false;
+    sessions.splice(oldestIdx, 1);
+    return true;
+  }
+  async function persistWithEvictionAndQuotaRecovery(options) {
+    const {
+      storageKey,
+      state,
+      maxSessions = MAX_SESSIONS,
+      maxCompressedBytes = MAX_COMPRESSED_BYTES,
+      ttlMs = SESSION_TTL_MS,
+      nowMs = Date.now(),
+      forceRaw = false,
+      shouldAbort,
+      storage = typeof localStorage !== "undefined" ? localStorage : void 0
+    } = options;
+    if (!storage || shouldAbort?.()) {
+      return {
+        persisted: false,
+        keptSessionIds: state.sessions.map((s) => s.id),
+        evictedSessionIds: [],
+        encodedBytes: 0,
+        evictedCount: 0
+      };
+    }
+    const initialCount = state.sessions.length;
+    const freshOnly = pruneExpiredSessions(state.sessions, nowMs, ttlMs);
+    const capped = enforceMaxSessions(freshOnly, state.activeSessionId, maxSessions);
+    const working = capped.map(
+      (s) => compactSessionForPersistence(s, s.id === state.activeSessionId)
+    );
+    let payload = {
+      version: 1,
+      activeSessionId: state.activeSessionId,
+      sidebarCollapsed: state.sidebarCollapsed,
+      sessions: working
+    };
+    let encoded = await encodeSessionPayload(payload, forceRaw);
+    let byteLen = utf8ByteLength(encoded);
+    while (byteLen > maxCompressedBytes && working.length > 1) {
+      if (!dropOldestNonActiveSession(working, state.activeSessionId)) break;
+      payload = { ...payload, sessions: working };
+      encoded = await encodeSessionPayload(payload, forceRaw);
+      byteLen = utf8ByteLength(encoded);
+    }
+    while (byteLen > maxCompressedBytes && working.length === 1 && working[0].messages.length > 1) {
+      working[0].messages.shift();
+      payload = { ...payload, sessions: working };
+      encoded = await encodeSessionPayload(payload, forceRaw);
+      byteLen = utf8ByteLength(encoded);
+    }
+    const computeEvicted = () => {
+      const keptSet = new Set(working.map((s) => s.id));
+      return state.sessions.filter((s) => !keptSet.has(s.id)).map((s) => s.id);
+    };
+    while (true) {
+      if (shouldAbort?.()) {
+        const evictedSessionIds = computeEvicted();
+        return {
+          persisted: false,
+          keptSessionIds: working.map((s) => s.id),
+          evictedSessionIds,
+          encodedBytes: 0,
+          evictedCount: Math.max(0, initialCount - working.length)
+        };
+      }
+      try {
+        storage.setItem(storageKey, encoded);
+        const evictedSessionIds = computeEvicted();
+        return {
+          persisted: true,
+          keptSessionIds: working.map((s) => s.id),
+          evictedSessionIds,
+          encodedBytes: byteLen,
+          evictedCount: Math.max(0, initialCount - working.length)
+        };
+      } catch {
+        if (working.length > 1 && dropOldestNonActiveSession(working, state.activeSessionId)) {
+          payload = { ...payload, sessions: working };
+          encoded = await encodeSessionPayload(payload, forceRaw);
+          byteLen = utf8ByteLength(encoded);
+          continue;
+        }
+        if (working.length === 1 && working[0].messages.length > 1) {
+          working[0].messages.shift();
+          payload = { ...payload, sessions: working };
+          encoded = await encodeSessionPayload(payload, forceRaw);
+          byteLen = utf8ByteLength(encoded);
+          continue;
+        }
+        const evictedSessionIds = computeEvicted();
+        return {
+          persisted: false,
+          keptSessionIds: working.map((s) => s.id),
+          evictedSessionIds,
+          encodedBytes: byteLen,
+          evictedCount: Math.max(0, initialCount - working.length)
+        };
+      }
+    }
+  }
+
+  // src/chat/sessions.ts
+  var SESSIONS_STORAGE_KEY = SESSIONS_STORAGE_PREFIX;
+  var LEGACY_STATE_STORAGE_KEY = "harmony.console.state.v2";
+  var MODE_BADGE_LABELS = {
+    chat: "Chat",
+    rag: "RAG",
+    research: "Research"
+  };
+  function normalizeMode(value) {
+    return value === "rag" || value === "research" ? value : "chat";
+  }
+  function generateSessionId() {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+    return `sess-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+  }
+  function deriveSessionTitle(messages) {
+    const firstUser = messages.find(
+      (m) => m.role === "user" && m.content.trim().length > 0
+    );
+    if (!firstUser) return "New Chat";
+    const collapsed = firstUser.content.trim().replace(/\s+/g, " ");
+    if (collapsed.length <= 40) return collapsed;
+    return `${collapsed.slice(0, 37).trimEnd()}...`;
+  }
+  function formatRelativeTime(timestampMs, nowMs = Date.now()) {
+    const diffMs = Math.max(0, nowMs - timestampMs);
+    const diffSec = Math.floor(diffMs / 1e3);
+    if (diffSec < 60) return "just now";
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const diffHours = Math.floor(diffMin / 60);
+    if (diffHours < 24) return `${diffHours}h ago`;
+    const diffDays = Math.floor(diffHours / 24);
+    if (diffDays < 7) return `${diffDays}d ago`;
+    try {
+      return new Date(timestampMs).toLocaleDateString();
+    } catch {
+      return `${diffDays}d ago`;
+    }
+  }
+  function createEmptySession(mode2 = "chat", nowMs = Date.now()) {
+    return {
+      id: generateSessionId(),
+      title: "New Chat",
+      mode: mode2,
+      messages: [],
+      attachedFiles: [],
+      ragDocumentIds: [],
+      compactedSummary: "",
+      compactedTurns: 0,
+      createdAt: nowMs,
+      updatedAt: nowMs
+    };
+  }
+  function sanitizeMessages(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (m) => Boolean(m) && typeof m === "object" && (m.role === "system" || m.role === "user" || m.role === "assistant") && typeof m.content === "string"
+    );
+  }
+  function sanitizeAttachedFiles(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item;
+      if (typeof rec.documentId !== "string" || !rec.documentId.trim()) continue;
+      if (seen.has(rec.documentId)) continue;
+      seen.add(rec.documentId);
+      out.push({
+        documentId: rec.documentId,
+        filename: typeof rec.filename === "string" && rec.filename.trim() ? rec.filename : rec.documentId,
+        chunks: typeof rec.chunks === "number" ? rec.chunks : void 0,
+        compressedBytes: typeof rec.compressedBytes === "number" ? rec.compressedBytes : void 0,
+        sizeBytes: typeof rec.sizeBytes === "number" ? rec.sizeBytes : void 0
+      });
+    }
+    return out;
+  }
+  function sanitizeCitations(raw) {
+    if (!Array.isArray(raw)) return void 0;
+    const out = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const c = item;
+      if (typeof c.sourceId !== "string" || !c.sourceId.trim()) continue;
+      out.push(
+        typeof c.peerId === "string" && c.peerId.trim() ? { sourceId: c.sourceId, peerId: c.peerId } : { sourceId: c.sourceId }
+      );
+    }
+    return out.length > 0 ? out : void 0;
+  }
+  function sanitizeStringArray(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = /* @__PURE__ */ new Set();
+    const out = [];
+    for (const item of raw) {
+      if (typeof item === "string" && item.trim() && !seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+    return out;
+  }
+  function sanitizeSession(raw, nowMs = Date.now()) {
+    if (!raw || typeof raw !== "object") return null;
+    const r = raw;
+    if (typeof r.id !== "string" || !r.id.trim()) return null;
+    const messages = sanitizeMessages(r.messages);
+    const title = typeof r.title === "string" && r.title.trim() && r.title !== "New Chat" ? r.title : deriveSessionTitle(messages);
+    const createdAt = typeof r.createdAt === "number" && Number.isFinite(r.createdAt) ? r.createdAt : nowMs;
+    const updatedAt = typeof r.updatedAt === "number" && Number.isFinite(r.updatedAt) ? r.updatedAt : createdAt;
+    const citations = sanitizeCitations(r.citations);
+    return {
+      id: r.id,
+      title,
+      mode: normalizeMode(r.mode),
+      messages,
+      attachedFiles: sanitizeAttachedFiles(r.attachedFiles),
+      ragDocumentIds: sanitizeStringArray(r.ragDocumentIds),
+      ...citations ? { citations } : {},
+      compactedSummary: typeof r.compactedSummary === "string" ? r.compactedSummary : "",
+      compactedTurns: typeof r.compactedTurns === "number" && Number.isFinite(r.compactedTurns) ? r.compactedTurns : 0,
+      createdAt,
+      updatedAt
+    };
+  }
+  var SessionStore = class {
+    storageKey;
+    maxSessions;
+    maxCompressedBytes;
+    ttlMs;
+    forceRaw;
+    sessions = [];
+    activeSessionId = "";
+    sidebarCollapsed = false;
+    ephemeralMode = false;
+    persistEpoch = 0;
+    writeQueue = Promise.resolve();
+    pendingAsyncHydration = false;
+    hydratePromise = null;
+    hasUserMutation = false;
+    constructor(optionsOrKey) {
+      if (typeof optionsOrKey === "string") {
+        this.storageKey = getOriginScopedSessionKey(optionsOrKey);
+        this.maxSessions = MAX_SESSIONS;
+        this.maxCompressedBytes = MAX_COMPRESSED_BYTES;
+        this.ttlMs = SESSION_TTL_MS;
+        this.forceRaw = false;
+      } else {
+        this.storageKey = getOriginScopedSessionKey(optionsOrKey?.storageKey);
+        this.maxSessions = optionsOrKey?.maxSessions ?? MAX_SESSIONS;
+        this.maxCompressedBytes = optionsOrKey?.maxCompressedBytes ?? MAX_COMPRESSED_BYTES;
+        this.ttlMs = optionsOrKey?.ttlMs ?? SESSION_TTL_MS;
+        this.forceRaw = optionsOrKey?.forceRaw ?? false;
+      }
+      this.load();
+    }
+    getStorageKey() {
+      return this.storageKey;
+    }
+    isEphemeralMode() {
+      return this.ephemeralMode;
+    }
+    setEphemeralMode(enabled) {
+      this.ephemeralMode = enabled;
+      if (enabled) {
+        this.persistEpoch += 1;
+        try {
+          localStorage.removeItem(this.storageKey);
+        } catch {
+        }
+        return;
+      }
+      const hasContent = this.sessions.some(
+        (s) => s.messages.length > 0 || s.attachedFiles.length > 0 || s.ragDocumentIds.length > 0 || Boolean(s.compactedSummary)
+      );
+      if (hasContent || this.sidebarCollapsed || this.sessions.length > 1) {
+        this.persist();
+      }
+    }
+    clearAllHistory() {
+      this.persistEpoch += 1;
+      this.hasUserMutation = true;
+      this.pendingAsyncHydration = false;
+      this.hydratePromise = null;
+      try {
+        localStorage.removeItem(this.storageKey);
+        localStorage.removeItem(SESSIONS_STORAGE_KEY);
+        localStorage.removeItem(LEGACY_STATE_STORAGE_KEY);
+      } catch {
+      }
+      const fresh = createEmptySession("chat", Date.now());
+      this.sessions = [fresh];
+      this.activeSessionId = fresh.id;
+      return fresh;
+    }
+    applyDecodedState(parsed, nowMs) {
+      const sanitized = parsed.sessions.map((s) => sanitizeSession(s, nowMs)).filter((s) => s !== null);
+      const nonExpired = pruneExpiredSessions(sanitized, nowMs, this.ttlMs);
+      const expiredRemoved = nonExpired.length < sanitized.length;
+      const requestedActive = typeof parsed.activeSessionId === "string" ? parsed.activeSessionId : "";
+      const effectiveActive = nonExpired.some((s) => s.id === requestedActive) ? requestedActive : [...nonExpired].sort((a, b) => b.updatedAt - a.updatedAt)[0]?.id ?? "";
+      const capped = enforceMaxSessions(nonExpired, effectiveActive, this.maxSessions);
+      this.sessions = capped;
+      if (typeof parsed.sidebarCollapsed === "boolean") {
+        this.sidebarCollapsed = parsed.sidebarCollapsed;
+      }
+      this.activeSessionId = capped.some((s) => s.id === effectiveActive) ? effectiveActive : [...capped].sort((a, b) => b.updatedAt - a.updatedAt)[0]?.id ?? "";
+      return expiredRemoved || capped.length < nonExpired.length;
+    }
+    load() {
+      const now = Date.now();
+      this.sessions = [];
+      this.activeSessionId = "";
+      this.sidebarCollapsed = false;
+      this.pendingAsyncHydration = false;
+      this.hydratePromise = null;
+      try {
+        const raw = localStorage.getItem(this.storageKey);
+        if (raw) {
+          if (raw.startsWith("gz:v1:")) {
+            this.pendingAsyncHydration = true;
+          } else {
+            const parsed = decodeSessionPayloadSync(raw);
+            if (parsed) {
+              const pruned = this.applyDecodedState(parsed, now);
+              if (pruned && this.sessions.length > 0) {
+                this.persist();
+              }
+            } else {
+              localStorage.removeItem(this.storageKey);
+            }
+          }
+        }
+      } catch {
+      }
+      if (!this.pendingAsyncHydration && this.sessions.length === 0) {
+        const migrated = this.tryMigrateLegacyState(now);
+        if (migrated) {
+          this.sessions = [migrated];
+          this.activeSessionId = migrated.id;
+          this.persist();
+        }
+      }
+      if (this.sessions.length === 0) {
+        const initial = createEmptySession("chat", now);
+        this.sessions = [initial];
+        this.activeSessionId = initial.id;
+      } else if (!this.sessions.some((s) => s.id === this.activeSessionId)) {
+        const sorted = this.getSortedSessions();
+        this.activeSessionId = sorted[0]?.id ?? this.sessions[0].id;
+      }
+    }
+    tryMigrateLegacyState(nowMs) {
+      try {
+        const raw = localStorage.getItem(LEGACY_STATE_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || parsed.version !== 2) return null;
+        const messages = sanitizeMessages(parsed.history);
+        const mode2 = normalizeMode(parsed.mode);
+        const compactedSummary = typeof parsed.compactedSummary === "string" ? parsed.compactedSummary : "";
+        if (messages.length === 0 && mode2 === "chat" && !compactedSummary) {
+          return null;
+        }
+        const session = createEmptySession(mode2, nowMs);
+        session.messages = messages;
+        session.compactedSummary = compactedSummary;
+        session.title = deriveSessionTitle(messages);
+        return session;
+      } catch {
+        return null;
+      }
+    }
+    hydrate() {
+      if (!this.pendingAsyncHydration) {
+        return Promise.resolve(false);
+      }
+      if (this.hydratePromise) {
+        return this.hydratePromise;
+      }
+      this.hydratePromise = (async () => {
+        this.pendingAsyncHydration = false;
+        try {
+          const raw = localStorage.getItem(this.storageKey);
+          if (!raw) return false;
+          const parsed = await decodeSessionPayload(raw);
+          if (!parsed) {
+            try {
+              localStorage.removeItem(this.storageKey);
+            } catch {
+            }
+            return false;
+          }
+          if (this.hasUserMutation) {
+            return false;
+          }
+          const now = Date.now();
+          const pruned = this.applyDecodedState(parsed, now);
+          if (this.sessions.length === 0) {
+            const initial = createEmptySession("chat", now);
+            this.sessions = [initial];
+            this.activeSessionId = initial.id;
+          }
+          if (pruned) {
+            this.persist();
+          }
+          return true;
+        } catch {
+          try {
+            localStorage.removeItem(this.storageKey);
+          } catch {
+          }
+          return false;
+        }
+      })();
+      return this.hydratePromise;
+    }
+    persist() {
+      if (this.ephemeralMode) return;
+      this.hasUserMutation = true;
+      const epoch = this.persistEpoch;
+      const snapshot = {
+        version: 1,
+        activeSessionId: this.activeSessionId,
+        sidebarCollapsed: this.sidebarCollapsed,
+        sessions: this.sessions.map((s) => ({
+          ...s,
+          messages: s.messages.map((m) => ({ ...m })),
+          attachedFiles: s.attachedFiles.map((f) => ({ ...f })),
+          ragDocumentIds: [...s.ragDocumentIds],
+          ...s.citations ? { citations: s.citations.map((c) => ({ ...c })) } : {}
+        }))
+      };
+      this.writeQueue = this.writeQueue.then(async () => {
+        if (epoch !== this.persistEpoch || this.ephemeralMode) return;
+        const result = await persistWithEvictionAndQuotaRecovery({
+          storageKey: this.storageKey,
+          state: snapshot,
+          maxSessions: this.maxSessions,
+          maxCompressedBytes: this.maxCompressedBytes,
+          ttlMs: this.ttlMs,
+          forceRaw: this.forceRaw,
+          shouldAbort: () => epoch !== this.persistEpoch || this.ephemeralMode
+        });
+        if (result.persisted && epoch === this.persistEpoch && result.evictedSessionIds.length > 0) {
+          const evicted = new Set(result.evictedSessionIds);
+          this.sessions = this.sessions.filter((s) => !evicted.has(s.id));
+        }
+      });
+    }
+    flushPersistence() {
+      return this.writeQueue;
+    }
+    getActiveSession() {
+      const found = this.sessions.find((s) => s.id === this.activeSessionId);
+      if (found) return found;
+      const fallback = this.sessions[0] ?? createEmptySession("chat");
+      if (this.sessions.length === 0) {
+        this.sessions.push(fallback);
+      }
+      this.activeSessionId = fallback.id;
+      return fallback;
+    }
+    getSortedSessions() {
+      return [...this.sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+    }
+    getAllSessions() {
+      return this.sessions;
+    }
+    isSidebarCollapsed() {
+      return this.sidebarCollapsed;
+    }
+    setSidebarCollapsed(collapsed) {
+      this.sidebarCollapsed = collapsed;
+      this.persist();
+    }
+    nextTimestamp() {
+      const maxExisting = this.sessions.reduce((max, s) => Math.max(max, s.updatedAt), 0);
+      return Math.max(Date.now(), maxExisting + 1);
+    }
+    createNewSession(forceNew = false) {
+      const current = this.getActiveSession();
+      const isEmpty = current.messages.length === 0 && current.attachedFiles.length === 0 && current.ragDocumentIds.length === 0 && !current.compactedSummary;
+      if (!forceNew && isEmpty) {
+        current.mode = "chat";
+        current.title = "New Chat";
+        current.updatedAt = this.nextTimestamp();
+        this.persist();
+        return current;
+      }
+      const fresh = createEmptySession("chat", this.nextTimestamp());
+      this.sessions.unshift(fresh);
+      this.activeSessionId = fresh.id;
+      this.persist();
+      return fresh;
+    }
+    selectSession(id) {
+      const target = this.sessions.find((s) => s.id === id);
+      if (!target) return null;
+      this.activeSessionId = target.id;
+      this.persist();
+      return target;
+    }
+    deleteSession(id) {
+      this.sessions = this.sessions.filter((s) => s.id !== id);
+      if (this.sessions.length === 0) {
+        const fresh = createEmptySession("chat", Date.now());
+        this.sessions = [fresh];
+        this.activeSessionId = fresh.id;
+      } else if (this.activeSessionId === id || !this.sessions.some((s) => s.id === this.activeSessionId)) {
+        const sorted = this.getSortedSessions();
+        this.activeSessionId = sorted[0].id;
+      }
+      this.persist();
+      return this.getActiveSession();
+    }
+    setActiveMode(mode2) {
+      const active = this.getActiveSession();
+      active.mode = mode2;
+      this.persist();
+    }
+    appendActiveTurns(turns, compactedSummary, compactedTurns) {
+      this.appendTurnsToSession(
+        this.activeSessionId,
+        turns,
+        compactedSummary,
+        compactedTurns
+      );
+    }
+    appendTurnsToSession(sessionId, turns, compactedSummary, compactedTurns) {
+      const target = this.sessions.find((s) => s.id === sessionId);
+      if (!target) return;
+      target.messages.push(...turns);
+      target.compactedSummary = compactedSummary;
+      target.compactedTurns = compactedTurns;
+      target.title = deriveSessionTitle(target.messages);
+      target.updatedAt = this.nextTimestamp();
+      this.persist();
+    }
+    setActiveCompaction(compactedSummary, compactedTurns) {
+      this.setSessionCompaction(
+        this.activeSessionId,
+        compactedSummary,
+        compactedTurns
+      );
+    }
+    setSessionCompaction(sessionId, compactedSummary, compactedTurns) {
+      const target = this.sessions.find((s) => s.id === sessionId);
+      if (!target) return;
+      target.compactedSummary = compactedSummary;
+      target.compactedTurns = compactedTurns;
+      this.persist();
+    }
+    setActiveAttachedFiles(files) {
+      const active = this.getActiveSession();
+      const seen = /* @__PURE__ */ new Set();
+      const deduped = [];
+      for (const file of files) {
+        if (!file.documentId || seen.has(file.documentId)) continue;
+        seen.add(file.documentId);
+        deduped.push({ ...file });
+      }
+      active.attachedFiles = deduped;
+      active.updatedAt = this.nextTimestamp();
+      this.persist();
+    }
+    attachFileToActive(file) {
+      const active = this.getActiveSession();
+      if (!active.attachedFiles.some((f) => f.documentId === file.documentId)) {
+        active.attachedFiles.push({ ...file });
+        active.updatedAt = this.nextTimestamp();
+        this.persist();
+      }
+    }
+    detachFileFromActive(documentId) {
+      const active = this.getActiveSession();
+      const before = active.attachedFiles.length;
+      active.attachedFiles = active.attachedFiles.filter(
+        (f) => f.documentId !== documentId
+      );
+      if (active.attachedFiles.length !== before) {
+        active.updatedAt = this.nextTimestamp();
+        this.persist();
+        return true;
+      }
+      return false;
+    }
+    setActiveRagDocumentIds(ids) {
+      const active = this.getActiveSession();
+      active.ragDocumentIds = Array.from(new Set(ids.filter(Boolean)));
+      this.persist();
+    }
+    attachRagDocumentToActive(documentId) {
+      if (!documentId) return;
+      const active = this.getActiveSession();
+      if (!active.ragDocumentIds.includes(documentId)) {
+        active.ragDocumentIds.push(documentId);
+        this.persist();
+      }
+    }
+    removeDocumentEverywhere(documentId) {
+      let changed = false;
+      for (const session of this.sessions) {
+        const prevAttached = session.attachedFiles.length;
+        session.attachedFiles = session.attachedFiles.filter(
+          (f) => f.documentId !== documentId
+        );
+        const prevRag = session.ragDocumentIds.length;
+        session.ragDocumentIds = session.ragDocumentIds.filter(
+          (id) => id !== documentId
+        );
+        if (session.attachedFiles.length !== prevAttached || session.ragDocumentIds.length !== prevRag) {
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.persist();
+      }
+    }
+  };
+  var SessionSidebarController = class {
+    constructor(options) {
+      this.options = options;
+      this.sidebarEl = document.getElementById("chat-sidebar");
+      this.listEl = document.getElementById("session-list");
+      this.toggleBtn = document.getElementById(
+        "sidebar-toggle-btn"
+      );
+      this.backdropEl = document.getElementById("sidebar-backdrop");
+      this.newChatBtn = document.getElementById(
+        "new-chat-btn"
+      );
+      this.clearHistoryBtn = document.getElementById(
+        "clear-history-btn"
+      );
+      this.clearConfirmEl = document.getElementById("clear-history-confirm");
+      this.clearConfirmBtn = document.getElementById(
+        "clear-history-confirm-btn"
+      );
+      this.clearCancelBtn = document.getElementById(
+        "clear-history-cancel-btn"
+      );
+      this.ephemeralToggleEl = document.getElementById(
+        "ephemeral-mode-toggle"
+      );
+      this.bindEvents();
+    }
+    options;
+    sidebarEl;
+    listEl;
+    toggleBtn;
+    backdropEl;
+    newChatBtn;
+    clearHistoryBtn;
+    clearConfirmEl;
+    clearConfirmBtn;
+    clearCancelBtn;
+    ephemeralToggleEl;
+    mobileOpen = false;
+    setEphemeralChecked(checked) {
+      if (this.ephemeralToggleEl) {
+        this.ephemeralToggleEl.checked = checked;
+      }
+    }
+    setCollapsed(collapsed) {
+      if (!this.sidebarEl) return;
+      this.sidebarEl.classList.toggle("collapsed", collapsed);
+      if (this.toggleBtn) {
+        this.toggleBtn.setAttribute(
+          "aria-expanded",
+          collapsed ? "false" : "true"
+        );
+      }
+    }
+    setMobileOpen(open) {
+      this.mobileOpen = open;
+      this.sidebarEl?.classList.toggle("mobile-open", open);
+      if (this.backdropEl) {
+        this.backdropEl.hidden = !open;
+      }
+    }
+    closeMobileDrawer() {
+      if (this.mobileOpen) {
+        this.setMobileOpen(false);
+      }
+    }
+    render(sessions, activeSessionId) {
+      if (!this.listEl) return;
+      const sorted = [...sessions].sort((a, b) => b.updatedAt - a.updatedAt);
+      this.listEl.innerHTML = sorted.map((session) => {
+        const isActive = session.id === activeSessionId;
+        const badgeLabel = MODE_BADGE_LABELS[session.mode] ?? "Chat";
+        const relTime = formatRelativeTime(session.updatedAt);
+        const attachCount = session.attachedFiles.length;
+        const attachNote = attachCount > 0 ? ` \xB7 ${attachCount} file${attachCount === 1 ? "" : "s"}` : "";
+        return `<div class="session-item${isActive ? " active" : ""}" role="button" tabindex="0" data-session-id="${escapeHtml(session.id)}" aria-current="${isActive ? "true" : "false"}">
+  <div class="session-item-top">
+    <span class="session-title">${escapeHtml(session.title || "New Chat")}</span>
+    <button type="button" class="session-delete-btn" data-delete-session="${escapeHtml(session.id)}" aria-label="Delete conversation ${escapeHtml(session.title || "New Chat")}" title="Delete conversation">\xD7</button>
+  </div>
+  <div class="session-item-meta">
+    <span class="session-mode-badge mode-${escapeHtml(session.mode)}">${escapeHtml(badgeLabel)}</span>
+    <span class="session-time">${escapeHtml(relTime)}${escapeHtml(attachNote)}</span>
+  </div>
+</div>`;
+      }).join("");
+    }
+    bindEvents() {
+      this.newChatBtn?.addEventListener("click", () => {
+        this.closeMobileDrawer();
+        this.options.onNewChat();
+      });
+      this.clearHistoryBtn?.addEventListener("click", () => {
+        if (this.clearConfirmEl) {
+          this.clearConfirmEl.hidden = !this.clearConfirmEl.hidden;
+        } else {
+          this.options.onClearAllHistory?.();
+        }
+      });
+      this.clearCancelBtn?.addEventListener("click", () => {
+        if (this.clearConfirmEl) {
+          this.clearConfirmEl.hidden = true;
+        }
+      });
+      this.clearConfirmBtn?.addEventListener("click", () => {
+        if (this.clearConfirmEl) {
+          this.clearConfirmEl.hidden = true;
+        }
+        this.closeMobileDrawer();
+        this.options.onClearAllHistory?.();
+      });
+      this.ephemeralToggleEl?.addEventListener("change", () => {
+        this.options.onToggleEphemeralMode?.(Boolean(this.ephemeralToggleEl?.checked));
+      });
+      this.toggleBtn?.addEventListener("click", () => {
+        const isNarrow = typeof window !== "undefined" && window.innerWidth <= 820;
+        if (isNarrow) {
+          this.setMobileOpen(!this.mobileOpen);
+          return;
+        }
+        if (!this.sidebarEl) return;
+        const nextCollapsed = !this.sidebarEl.classList.contains("collapsed");
+        this.setCollapsed(nextCollapsed);
+        this.options.onToggleCollapsed?.(nextCollapsed);
+      });
+      this.backdropEl?.addEventListener("click", () => {
+        this.setMobileOpen(false);
+      });
+      this.listEl?.addEventListener("click", (e) => {
+        const target = e.target;
+        const delBtn = target?.closest("[data-delete-session]");
+        if (delBtn) {
+          e.stopPropagation();
+          const id = delBtn.dataset.deleteSession;
+          if (id) this.options.onDeleteSession(id);
+          return;
+        }
+        const item = target?.closest("[data-session-id]");
+        if (item?.dataset.sessionId) {
+          this.closeMobileDrawer();
+          this.options.onSelectSession(item.dataset.sessionId);
+        }
+      });
+      this.listEl?.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        const target = e.target;
+        if (target?.closest("[data-delete-session]")) return;
+        const item = target?.closest("[data-session-id]");
+        if (item?.dataset.sessionId) {
+          e.preventDefault();
+          this.closeMobileDrawer();
+          this.options.onSelectSession(item.dataset.sessionId);
+        }
+      });
+    }
+  };
+  var AttachmentChipsController = class {
+    constructor(options) {
+      this.options = options;
+      this.hostEl = document.getElementById("chat-attachment-chips");
+      this.bindEvents();
+    }
+    options;
+    hostEl;
+    render(files, mode2) {
+      if (!this.hostEl) return;
+      if (mode2 !== "chat" || files.length === 0) {
+        this.hostEl.hidden = true;
+        this.hostEl.innerHTML = "";
+        return;
+      }
+      this.hostEl.hidden = false;
+      this.hostEl.innerHTML = files.map(
+        (file) => `<span class="attachment-chip" data-doc-id="${escapeHtml(file.documentId)}"><span class="attachment-chip-name">${escapeHtml(file.filename)}</span><button type="button" class="attachment-chip-remove" data-detach-id="${escapeHtml(file.documentId)}" aria-label="Detach ${escapeHtml(file.filename)}" title="Detach from this chat">\xD7</button></span>`
+      ).join("");
+    }
+    bindEvents() {
+      this.hostEl?.addEventListener("click", (e) => {
+        const btn = e.target?.closest(
+          "[data-detach-id]"
+        );
+        if (!btn?.dataset.detachId) return;
+        e.stopPropagation();
+        this.options.onDetach(btn.dataset.detachId);
+      });
+    }
+  };
 
   // src/chat/stream-smoother.ts
   var StreamTextSmoother = class {
@@ -1029,7 +2098,7 @@ ${excerpts.join("\n\n")}
   };
 
   // src/chat/app.ts
-  var STORAGE_KEY = document.body.dataset.storageKey ?? "harmony.console.state.v2";
+  var STORAGE_KEY = document.body.dataset.storageKey ?? SESSIONS_STORAGE_KEY;
   var EMPTY_RAG_LABEL = document.body.dataset.emptyRagLabel ?? "0 matching knowledge chunks";
   var messagesEl = mustGetElementById("messages");
   var form = mustGetElementById("chat-form");
@@ -1042,14 +2111,11 @@ ${excerpts.join("\n\n")}
   var kvBadgeEl = mustGetElementById("kv-badge");
   var modeHintEl = mustGetElementById("mode-hint");
   var modeBtns = Array.from(document.querySelectorAll(".mode-btn"));
-  var newChatBtn = mustGetElementById("new-chat-btn");
   var attachContextBtn = mustGetElementById("attach-context-btn");
   var contextBudgetPill = mustGetElementById("context-budget-pill");
   var compactionPill = mustGetElementById("compaction-pill");
   var model = "swarm-auto";
   var mode = "chat";
-  var history = [];
-  var compactedSummary = "";
   var ragMaxContextTokens = 1500;
   var activeController = null;
   var activeSmoother = null;
@@ -1062,9 +2128,13 @@ ${excerpts.join("\n\n")}
     rag: "TurboQuant-reranked Federated RAG grounding via /v1/rag/query",
     research: "Starlark recursive sub-query planner via /v1/research/deep"
   };
+  var sessionStore = new SessionStore(
+    STORAGE_KEY === "harmony.console.state.v2" ? SESSIONS_STORAGE_KEY : STORAGE_KEY
+  );
   function updateContextBudgetPill() {
-    const historyTokens = history.reduce((sum, m) => sum + estimateTokens(m.content), 0);
-    const summaryTokens = estimateTokens(compactedSummary);
+    const active = sessionStore.getActiveSession();
+    const historyTokens = active.messages.reduce((sum, m) => sum + estimateTokens(m.content), 0);
+    const summaryTokens = estimateTokens(active.compactedSummary);
     const docTokens = contextDrawer.getTotalTokens();
     const draftTokens = estimateTokens(promptEl.value);
     const total = historyTokens + summaryTokens + docTokens + draftTokens;
@@ -1073,21 +2143,67 @@ ${excerpts.join("\n\n")}
   var chatAuth = new ChatAuthBannerController({
     onAuthenticated: () => {
       void refreshMeta();
-      void contextDrawer.refreshDocuments(true);
+      void contextDrawer.refreshDocuments(false);
+    }
+  });
+  var attachmentChips = new AttachmentChipsController({
+    onDetach: (documentId) => {
+      sessionStore.detachFileFromActive(documentId);
+      syncAttachmentsUi();
+      renderSidebar();
     }
   });
   var contextDrawer = new ContextDrawerController({
     onDocumentsChanged: updateContextBudgetPill,
     onLayoutChange: () => scrollToBottom(messagesEl),
-    onUnauthorized: (msg) => chatAuth.handleUnauthorized(msg)
-  });
-  function persistState() {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: 2, mode, history, compactedSummary }));
-    } catch {
+    onUnauthorized: (msg) => chatAuth.handleUnauthorized(msg),
+    onDocumentAttached: (file) => {
+      if (mode === "chat") {
+        sessionStore.attachFileToActive(file);
+      } else {
+        sessionStore.attachRagDocumentToActive(file.documentId);
+      }
+      syncAttachmentsUi();
+      renderSidebar();
+    },
+    onAttachmentsChanged: (ids, files) => {
+      if (mode === "chat") {
+        sessionStore.setActiveAttachedFiles(files);
+      } else {
+        sessionStore.setActiveRagDocumentIds(ids);
+      }
+      syncAttachmentsUi();
+      renderSidebar();
+    },
+    onDocumentDeleted: (documentId) => {
+      sessionStore.removeDocumentEverywhere(documentId);
+      syncAttachmentsUi();
+      renderSidebar();
     }
+  });
+  var sidebar = new SessionSidebarController({
+    onNewChat: () => startNewChat(),
+    onSelectSession: (id) => switchToSession(id),
+    onDeleteSession: (id) => handleDeleteSession(id),
+    onToggleCollapsed: (collapsed) => sessionStore.setSidebarCollapsed(collapsed),
+    onClearAllHistory: () => handleClearAllHistory(),
+    onToggleEphemeralMode: (enabled) => sessionStore.setEphemeralMode(enabled)
+  });
+  function syncDrawerAttachmentsForActiveSession() {
+    const active = sessionStore.getActiveSession();
+    const ids = mode === "chat" ? active.attachedFiles.map((f) => f.documentId) : active.ragDocumentIds;
+    contextDrawer.setAttachedDocumentIds(ids);
   }
-  function updateCompactionPill(compactedTurns) {
+  function syncAttachmentsUi() {
+    syncDrawerAttachmentsForActiveSession();
+    const active = sessionStore.getActiveSession();
+    attachmentChips.render(active.attachedFiles, mode);
+    updateContextBudgetPill();
+  }
+  function renderSidebar() {
+    sidebar.render(sessionStore.getAllSessions(), sessionStore.getActiveSession().id);
+  }
+  function updateCompactionPill(compactedTurns, compactedSummary = sessionStore.getActiveSession().compactedSummary) {
     if (compactedSummary && compactedSummary.trim().length > 0) {
       compactionPill.hidden = false;
       compactionPill.textContent = compactedTurns > 0 ? `Compacted ${compactedTurns} earlier turn(s)` : "Context compacted";
@@ -1098,10 +2214,12 @@ ${excerpts.join("\n\n")}
   }
   function setMode(nextMode) {
     mode = nextMode === "rag" || nextMode === "research" ? nextMode : "chat";
+    sessionStore.setActiveMode(mode);
     modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
     modeHintEl.textContent = MODE_HINTS[mode];
     contextDrawer.syncVisibility(mode);
-    persistState();
+    syncAttachmentsUi();
+    renderSidebar();
   }
   modeBtns.forEach((btn) => btn.addEventListener("click", () => setMode(btn.dataset.mode ?? "chat")));
   messagesEl.addEventListener("click", (e) => {
@@ -1122,12 +2240,7 @@ ${excerpts.join("\n\n")}
     sendBtn.disabled = running;
     stopBtn.style.display = running ? "inline-block" : "none";
   }
-  stopBtn.addEventListener("click", () => {
-    activeSmoother?.flushAndStop();
-    activeController?.abort();
-  });
-  attachContextBtn.addEventListener("click", () => contextDrawer.togglePinned(mode));
-  newChatBtn.addEventListener("click", () => {
+  function abortActiveGeneration() {
     if (activeSmoother) {
       activeSmoother.flushAndStop();
       activeSmoother = null;
@@ -1136,18 +2249,70 @@ ${excerpts.join("\n\n")}
       activeController.abort();
       activeController = null;
     }
-    history = [];
-    compactedSummary = "";
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-    } catch {
-    }
+    setGenerating(false);
+  }
+  function renderActiveSession() {
+    const active = sessionStore.getActiveSession();
+    mode = active.mode;
+    modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+    modeHintEl.textContent = MODE_HINTS[mode];
+    contextDrawer.syncVisibility(mode);
     messagesEl.innerHTML = "";
-    updateCompactionPill(0);
-    updateContextBudgetPill();
-    renderWelcomeCard();
+    if (active.messages.length === 0) {
+      renderWelcomeCard();
+    } else {
+      for (const turn of active.messages) {
+        if (turn.role === "user") createUserMessage(messagesEl, turn.content);
+        else if (turn.role === "assistant") {
+          const card = createAssistantCard(messagesEl);
+          card.body.innerHTML = renderMarkdown(turn.content);
+        }
+      }
+    }
+    updateCompactionPill(active.compactedTurns, active.compactedSummary);
+    syncAttachmentsUi();
+    renderSidebar();
+  }
+  function startNewChat() {
+    abortActiveGeneration();
+    sessionStore.createNewSession();
+    contextDrawer.setPinnedOpen(false, "chat");
+    renderActiveSession();
     promptEl.focus();
+  }
+  function switchToSession(id) {
+    if (id === sessionStore.getActiveSession().id) return;
+    abortActiveGeneration();
+    const target = sessionStore.selectSession(id);
+    if (!target) return;
+    contextDrawer.setPinnedOpen(false, target.mode);
+    renderActiveSession();
+  }
+  function handleDeleteSession(id) {
+    const deletingActive = id === sessionStore.getActiveSession().id;
+    if (deletingActive) {
+      abortActiveGeneration();
+    }
+    const nextActive = sessionStore.deleteSession(id);
+    if (deletingActive) {
+      contextDrawer.setPinnedOpen(false, nextActive.mode);
+      renderActiveSession();
+    } else {
+      renderSidebar();
+    }
+  }
+  function handleClearAllHistory() {
+    abortActiveGeneration();
+    sessionStore.clearAllHistory();
+    contextDrawer.setPinnedOpen(false, "chat");
+    renderActiveSession();
+    promptEl.focus();
+  }
+  stopBtn.addEventListener("click", () => {
+    activeSmoother?.flushAndStop();
+    activeController?.abort();
   });
+  attachContextBtn.addEventListener("click", () => contextDrawer.togglePinned(mode));
   promptEl.addEventListener("input", () => updateContextBudgetPill());
   promptEl.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
@@ -1188,10 +2353,10 @@ ${excerpts.join("\n\n")}
     if (signal?.aborted) return true;
     return typeof err === "object" && err !== null && "name" in err && err.name === "AbortError";
   }
-  async function streamCompletion(card, messages, signal, extraMeta = {}) {
+  async function streamCompletion(card, messages, signal, extraMeta = {}, ragEnabled = false) {
     updateThinkingPhase(card.body, "Composing response...");
     const res = await apiChatStream(
-      { model, stream: true, max_tokens: 512, repetition_penalty: 1.1, messages },
+      { model, stream: true, max_tokens: 512, repetition_penalty: 1.1, rag: ragEnabled, messages },
       signal
     );
     if (!res.ok) {
@@ -1236,10 +2401,14 @@ Error: ${ev.error.message ?? "stream error"}`);
     return fullText;
   }
   async function runChatOrRag(card, prompt, signal, forceRag) {
-    const attachedIds = contextDrawer.getAttachedDocumentIds();
+    const active = sessionStore.getActiveSession();
+    const targetSessionId = active.id;
+    const attachedIds = forceRag ? [...active.ragDocumentIds] : active.attachedFiles.map((f) => f.documentId);
     const useRag = forceRag || attachedIds.length > 0;
     let requestMessages;
     let extraMeta = {};
+    let nextSummary = active.compactedSummary;
+    let nextCompactedTurns = active.compactedTurns;
     if (useRag) {
       updateThinkingPhase(card.body, "Retrieving context...");
       const body = await apiRagQuery({ query: prompt, top_k: 5, document_ids: attachedIds }, signal);
@@ -1254,9 +2423,13 @@ Error: ${ev.error.message ?? "stream error"}`);
         cacheHit: body.cache_hit ?? "none",
         queueTier: body.queue_tier ?? "consumer"
       };
-      const compacted = buildCompactedMessages(history, ragMaxContextTokens, compactedSummary);
-      compactedSummary = compacted.summary;
-      updateCompactionPill(compacted.compactedTurns);
+      const compacted = buildCompactedMessages(active.messages, ragMaxContextTokens, active.compactedSummary);
+      nextSummary = compacted.summary;
+      nextCompactedTurns = compacted.compactedTurns;
+      sessionStore.setSessionCompaction(targetSessionId, nextSummary, nextCompactedTurns);
+      if (sessionStore.getActiveSession().id === targetSessionId) {
+        updateCompactionPill(nextCompactedTurns, nextSummary);
+      }
       if (chunks.length > 0) {
         renderRagDisclosure(card.timelineHost, chunks, body.queried_peers, "Attached/RAG");
         const systemContext = formatRagSystemContextMessage(chunks);
@@ -1269,25 +2442,32 @@ Error: ${ev.error.message ?? "stream error"}`);
         requestMessages = [...compacted.messages, { role: "user", content: prompt }];
       }
     } else {
-      const nextHist = [...history, { role: "user", content: prompt }];
-      const compacted = buildCompactedMessages(nextHist, ragMaxContextTokens, compactedSummary);
-      compactedSummary = compacted.summary;
-      updateCompactionPill(compacted.compactedTurns);
+      const nextHist = [...active.messages, { role: "user", content: prompt }];
+      const compacted = buildCompactedMessages(nextHist, ragMaxContextTokens, active.compactedSummary);
+      nextSummary = compacted.summary;
+      nextCompactedTurns = compacted.compactedTurns;
+      sessionStore.setSessionCompaction(targetSessionId, nextSummary, nextCompactedTurns);
+      if (sessionStore.getActiveSession().id === targetSessionId) {
+        updateCompactionPill(nextCompactedTurns, nextSummary);
+      }
       requestMessages = compacted.messages;
     }
-    const fullText = await streamCompletion(card, requestMessages, signal, extraMeta);
+    const fullText = await streamCompletion(card, requestMessages, signal, extraMeta, useRag);
     if (fullText !== null) {
-      history.push({ role: "user", content: prompt });
-      if (fullText) history.push({ role: "assistant", content: fullText });
-      persistState();
+      const turns = [{ role: "user", content: prompt }];
+      if (fullText) turns.push({ role: "assistant", content: fullText });
+      sessionStore.appendTurnsToSession(targetSessionId, turns, nextSummary, nextCompactedTurns);
+      renderSidebar();
       updateContextBudgetPill();
     }
   }
   async function runDeepResearch(card, prompt, signal) {
+    const active = sessionStore.getActiveSession();
+    const targetSessionId = active.id;
     const listEl = createResearchTimeline(card.timelineHost);
     updateThinkingPhase(card.body, "Retrieving context...");
     const res = await apiDeepResearchStream(
-      { query: prompt, max_iterations: 3, document_ids: contextDrawer.getAttachedDocumentIds() },
+      { query: prompt, max_iterations: 3, document_ids: [...active.ragDocumentIds] },
       signal
     );
     if (!res.ok) {
@@ -1347,9 +2527,16 @@ Error: ${ev.error.message ?? "stream error"}`);
     }
     if (finalEventMeta) renderTelemetryStrip(card.strip, finalEventMeta, statusCache);
     if (finalAnswer) {
-      history.push({ role: "user", content: prompt });
-      history.push({ role: "assistant", content: finalAnswer });
-      persistState();
+      sessionStore.appendTurnsToSession(
+        targetSessionId,
+        [
+          { role: "user", content: prompt },
+          { role: "assistant", content: finalAnswer }
+        ],
+        active.compactedSummary,
+        active.compactedTurns
+      );
+      renderSidebar();
       updateContextBudgetPill();
     }
   }
@@ -1360,35 +2547,8 @@ Error: ${ev.error.message ?? "stream error"}`);
     );
   }
   function restoreState() {
-    let loaded = false;
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && parsed.version === 2) {
-          if (typeof parsed.mode === "string") setMode(parsed.mode);
-          if (typeof parsed.compactedSummary === "string") compactedSummary = parsed.compactedSummary;
-          if (Array.isArray(parsed.history)) {
-            history = parsed.history.filter(
-              (m) => Boolean(m) && (m.role === "system" || m.role === "user" || m.role === "assistant") && typeof m.content === "string"
-            );
-            for (const turn of history) {
-              if (turn.role === "user") createUserMessage(messagesEl, turn.content);
-              else if (turn.role === "assistant") {
-                const card = createAssistantCard(messagesEl);
-                card.body.innerHTML = renderMarkdown(turn.content);
-              }
-            }
-            loaded = history.length > 0;
-          }
-        }
-      }
-    } catch {
-    }
-    if (!loaded) renderWelcomeCard();
-    contextDrawer.syncVisibility(mode);
-    updateCompactionPill(0);
-    updateContextBudgetPill();
+    sidebar.setCollapsed(sessionStore.isSidebarCollapsed());
+    renderActiveSession();
   }
   form.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -1429,6 +2589,11 @@ Error: ${ev.error.message ?? "stream error"}`);
   });
   chatAuth.initOnBoot();
   restoreState();
+  void sessionStore.hydrate().then((hydrated) => {
+    if (hydrated) {
+      restoreState();
+    }
+  });
   void refreshMeta();
-  void contextDrawer.refreshDocuments(true);
+  void contextDrawer.refreshDocuments(false);
 })();

@@ -218,6 +218,7 @@ describe("ContextDrawerController (Phase 7 Red->Green)", () => {
           );
         }
         if (url === "/v1/chat/completions") {
+          postedBodies.push({ url, body: JSON.parse(String(init?.body)) as Record<string, unknown> });
           const sse =
             'data: {"choices":[{"delta":{"content":"Answer"}}]}\n\n' +
             'data: {"swarm_telemetry":{"ttft_ms":5,"tokens_per_second":20,"kv_quant_mode":"turboquant"}}\n\n' +
@@ -242,15 +243,28 @@ describe("ContextDrawerController (Phase 7 Red->Green)", () => {
 
     const promptEl = document.getElementById("prompt") as HTMLTextAreaElement;
     const form = document.getElementById("chat-form") as HTMLFormElement;
+    const sendBtn = document.getElementById("send") as HTMLButtonElement;
+
+    // In Chat mode with no per-chat attachments, corpus docs are NOT auto-attached.
+    promptEl.value = "General chat question";
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(postedBodies.some((p) => p.url === "/v1/chat/completions")).toBe(true));
+    expect(postedBodies.some((p) => p.url === "/v1/rag/query")).toBe(false);
+    expect(postedBodies.find((p) => p.url === "/v1/chat/completions")?.body.rag).toBe(false);
+
+    await vi.waitFor(() => expect(sendBtn.disabled).toBe(false));
+
+    // Explicitly attach the document pill in Chat mode -> routes document_ids to /v1/rag/query.
+    (document.querySelector('#context-doc-pills .doc-pill[data-doc-id="doc-abc"]') as HTMLElement).click();
     promptEl.value = "Summarize attached spec";
     form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
 
     await vi.waitFor(() => expect(postedBodies.some((p) => p.url === "/v1/rag/query")).toBe(true));
     expect(postedBodies.find((p) => p.url === "/v1/rag/query")?.body.document_ids).toEqual(["doc-abc"]);
 
-    const sendBtn = document.getElementById("send") as HTMLButtonElement;
     await vi.waitFor(() => expect(sendBtn.disabled).toBe(false));
     (document.querySelector('.mode-btn[data-mode="research"]') as HTMLButtonElement).click();
+    (document.querySelector('#context-doc-pills .doc-pill[data-doc-id="doc-abc"]') as HTMLElement).click();
     promptEl.value = "Deep dive spec";
     form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
 

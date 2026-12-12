@@ -6,13 +6,16 @@ import {
   apiUploadDocumentFile,
   mustGetElementById,
 } from "../shared/api-client.js";
-import type { IndexedDocument, QueryMode } from "../shared/types.js";
+import type { AttachedFileRef, IndexedDocument, QueryMode } from "../shared/types.js";
 import { escapeHtml } from "./message-list.js";
 
 export interface ContextDrawerOptions {
   onDocumentsChanged: () => void;
   onLayoutChange: () => void;
   onUnauthorized?: (message: string) => void;
+  onDocumentAttached?: (file: AttachedFileRef) => void;
+  onAttachmentsChanged?: (attachedIds: string[], attachedFiles: AttachedFileRef[]) => void;
+  onDocumentDeleted?: (documentId: string) => void;
 }
 
 export class ContextDrawerController {
@@ -70,6 +73,32 @@ export class ContextDrawerController {
 
   public getAttachedDocumentIds(): string[] {
     return Array.from(this.attachedIds);
+  }
+
+  public getAttachedFiles(): AttachedFileRef[] {
+    return Array.from(this.attachedIds).map((id) => {
+      const doc = this.documentsList.find((d) => d.document_id === id);
+      return {
+        documentId: id,
+        filename: doc?.filename || id,
+        chunks: doc?.chunks,
+        compressedBytes: doc?.compressed_bytes,
+      };
+    });
+  }
+
+  public setAttachedDocumentIds(ids: readonly string[]): void {
+    this.attachedIds.clear();
+    for (const id of ids) {
+      if (id) this.attachedIds.add(id);
+    }
+    this.renderPills();
+    this.options.onDocumentsChanged();
+  }
+
+  public setPinnedOpen(open: boolean, mode: QueryMode): void {
+    this.pinnedOpen = open;
+    this.syncVisibility(mode);
   }
 
   public getTotalTokens(): number {
@@ -132,6 +161,14 @@ export class ContextDrawerController {
       this.uploadStatus.textContent = data.deduplicated
         ? `Deduplicated ${data.filename || file.name} (${data.chunks_indexed ?? 0} chunks)`
         : `Indexed ${data.filename || file.name} (${data.chunks_indexed ?? 0} chunks)`;
+      if (data.document_id) {
+        this.options.onDocumentAttached?.({
+          documentId: data.document_id,
+          filename: data.filename || file.name,
+          chunks: data.chunks_indexed,
+          sizeBytes: file.size,
+        });
+      }
       await this.refreshDocuments(false);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -218,6 +255,7 @@ export class ContextDrawerController {
           try {
             await apiDeleteDocument(id);
             this.attachedIds.delete(id);
+            this.options.onDocumentDeleted?.(id);
             await this.refreshDocuments(false);
           } catch (err) {
             if (err instanceof ApiError && err.status === 401) {
@@ -235,6 +273,7 @@ export class ContextDrawerController {
         else this.attachedIds.add(id);
         this.renderPills();
         this.options.onDocumentsChanged();
+        this.options.onAttachmentsChanged?.(this.getAttachedDocumentIds(), this.getAttachedFiles());
         this.options.onLayoutChange();
       }
     });
@@ -267,6 +306,14 @@ export class ContextDrawerController {
           this.contentEl.value = "";
           this.tagsEl.value = "";
           this.modal.hidden = true;
+          if (data.document_id) {
+            this.options.onDocumentAttached?.({
+              documentId: data.document_id,
+              filename: data.filename || filename,
+              chunks: data.chunks_indexed,
+              sizeBytes: content.length,
+            });
+          }
           await this.refreshDocuments(false);
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) {

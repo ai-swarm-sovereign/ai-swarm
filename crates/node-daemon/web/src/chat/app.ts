@@ -37,9 +37,15 @@ import {
   formatRagSystemContextMessage,
   renderRagDisclosure,
 } from "./research-timeline.js";
+import {
+  AttachmentChipsController,
+  SESSIONS_STORAGE_KEY,
+  SessionSidebarController,
+  SessionStore,
+} from "./sessions.js";
 import { StreamTextSmoother } from "./stream-smoother.js";
 
-const STORAGE_KEY = document.body.dataset.storageKey ?? "harmony.console.state.v2";
+const STORAGE_KEY = document.body.dataset.storageKey ?? SESSIONS_STORAGE_KEY;
 const EMPTY_RAG_LABEL = document.body.dataset.emptyRagLabel ?? "0 matching knowledge chunks";
 
 const messagesEl = mustGetElementById("messages");
@@ -53,15 +59,12 @@ const layersEl = mustGetElementById("layers");
 const kvBadgeEl = mustGetElementById("kv-badge");
 const modeHintEl = mustGetElementById("mode-hint");
 const modeBtns = Array.from(document.querySelectorAll<HTMLButtonElement>(".mode-btn"));
-const newChatBtn = mustGetElementById<HTMLButtonElement>("new-chat-btn");
 const attachContextBtn = mustGetElementById<HTMLButtonElement>("attach-context-btn");
 const contextBudgetPill = mustGetElementById("context-budget-pill");
 const compactionPill = mustGetElementById("compaction-pill");
 
 let model = "swarm-auto";
 let mode: QueryMode = "chat";
-let history: ChatMessage[] = [];
-let compactedSummary = "";
 let ragMaxContextTokens = 1500;
 let activeController: AbortController | null = null;
 let activeSmoother: StreamTextSmoother | null = null;
@@ -76,9 +79,14 @@ const MODE_HINTS: Record<QueryMode, string> = {
   research: "Starlark recursive sub-query planner via /v1/research/deep",
 };
 
+const sessionStore = new SessionStore(
+  STORAGE_KEY === "harmony.console.state.v2" ? SESSIONS_STORAGE_KEY : STORAGE_KEY,
+);
+
 function updateContextBudgetPill(): void {
-  const historyTokens = history.reduce((sum, m) => sum + estimateTokens(m.content), 0);
-  const summaryTokens = estimateTokens(compactedSummary);
+  const active = sessionStore.getActiveSession();
+  const historyTokens = active.messages.reduce((sum, m) => sum + estimateTokens(m.content), 0);
+  const summaryTokens = estimateTokens(active.compactedSummary);
   const docTokens = contextDrawer.getTotalTokens();
   const draftTokens = estimateTokens(promptEl.value);
   const total = historyTokens + summaryTokens + docTokens + draftTokens;
@@ -88,7 +96,15 @@ function updateContextBudgetPill(): void {
 const chatAuth = new ChatAuthBannerController({
   onAuthenticated: () => {
     void refreshMeta();
-    void contextDrawer.refreshDocuments(true);
+    void contextDrawer.refreshDocuments(false);
+  },
+});
+
+const attachmentChips = new AttachmentChipsController({
+  onDetach: (documentId) => {
+    sessionStore.detachFileFromActive(documentId);
+    syncAttachmentsUi();
+    renderSidebar();
   },
 });
 
@@ -97,17 +113,61 @@ const contextDrawer = new ContextDrawerController({
   onDocumentsChanged: updateContextBudgetPill,
   onLayoutChange: () => scrollToBottom(messagesEl),
   onUnauthorized: (msg) => chatAuth.handleUnauthorized(msg),
+  onDocumentAttached: (file) => {
+    if (mode === "chat") {
+      sessionStore.attachFileToActive(file);
+    } else {
+      sessionStore.attachRagDocumentToActive(file.documentId);
+    }
+    syncAttachmentsUi();
+    renderSidebar();
+  },
+  onAttachmentsChanged: (ids, files) => {
+    if (mode === "chat") {
+      sessionStore.setActiveAttachedFiles(files);
+    } else {
+      sessionStore.setActiveRagDocumentIds(ids);
+    }
+    syncAttachmentsUi();
+    renderSidebar();
+  },
+  onDocumentDeleted: (documentId) => {
+    sessionStore.removeDocumentEverywhere(documentId);
+    syncAttachmentsUi();
+    renderSidebar();
+  },
 });
 
-function persistState(): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ version: 2, mode, history, compactedSummary }));
-  } catch {
-    // Ignore storage quota / disabled localStorage
-  }
+const sidebar = new SessionSidebarController({
+  onNewChat: () => startNewChat(),
+  onSelectSession: (id) => switchToSession(id),
+  onDeleteSession: (id) => handleDeleteSession(id),
+  onToggleCollapsed: (collapsed) => sessionStore.setSidebarCollapsed(collapsed),
+  onClearAllHistory: () => handleClearAllHistory(),
+  onToggleEphemeralMode: (enabled) => sessionStore.setEphemeralMode(enabled),
+});
+
+function syncDrawerAttachmentsForActiveSession(): void {
+  const active = sessionStore.getActiveSession();
+  const ids = mode === "chat" ? active.attachedFiles.map((f) => f.documentId) : active.ragDocumentIds;
+  contextDrawer.setAttachedDocumentIds(ids);
 }
 
-function updateCompactionPill(compactedTurns: number): void {
+function syncAttachmentsUi(): void {
+  syncDrawerAttachmentsForActiveSession();
+  const active = sessionStore.getActiveSession();
+  attachmentChips.render(active.attachedFiles, mode);
+  updateContextBudgetPill();
+}
+
+function renderSidebar(): void {
+  sidebar.render(sessionStore.getAllSessions(), sessionStore.getActiveSession().id);
+}
+
+function updateCompactionPill(
+  compactedTurns: number,
+  compactedSummary = sessionStore.getActiveSession().compactedSummary,
+): void {
   if (compactedSummary && compactedSummary.trim().length > 0) {
     compactionPill.hidden = false;
     compactionPill.textContent =
@@ -120,10 +180,12 @@ function updateCompactionPill(compactedTurns: number): void {
 
 function setMode(nextMode: string): void {
   mode = nextMode === "rag" || nextMode === "research" ? nextMode : "chat";
+  sessionStore.setActiveMode(mode);
   modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
   modeHintEl.textContent = MODE_HINTS[mode];
   contextDrawer.syncVisibility(mode);
-  persistState();
+  syncAttachmentsUi();
+  renderSidebar();
 }
 
 modeBtns.forEach((btn) => btn.addEventListener("click", () => setMode(btn.dataset.mode ?? "chat")));
@@ -149,12 +211,7 @@ function setGenerating(running: boolean): void {
   stopBtn.style.display = running ? "inline-block" : "none";
 }
 
-stopBtn.addEventListener("click", () => {
-  activeSmoother?.flushAndStop();
-  activeController?.abort();
-});
-attachContextBtn.addEventListener("click", () => contextDrawer.togglePinned(mode));
-newChatBtn.addEventListener("click", () => {
+function abortActiveGeneration(): void {
   if (activeSmoother) {
     activeSmoother.flushAndStop();
     activeSmoother = null;
@@ -163,19 +220,77 @@ newChatBtn.addEventListener("click", () => {
     activeController.abort();
     activeController = null;
   }
-  history = [];
-  compactedSummary = "";
-  try {
-    localStorage.removeItem(STORAGE_KEY);
-  } catch {
-    // Ignore
-  }
+  setGenerating(false);
+}
+
+function renderActiveSession(): void {
+  const active = sessionStore.getActiveSession();
+  mode = active.mode;
+  modeBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+  modeHintEl.textContent = MODE_HINTS[mode];
+  contextDrawer.syncVisibility(mode);
+
   messagesEl.innerHTML = "";
-  updateCompactionPill(0);
-  updateContextBudgetPill();
-  renderWelcomeCard();
+  if (active.messages.length === 0) {
+    renderWelcomeCard();
+  } else {
+    for (const turn of active.messages) {
+      if (turn.role === "user") createUserMessage(messagesEl, turn.content);
+      else if (turn.role === "assistant") {
+        const card = createAssistantCard(messagesEl);
+        card.body.innerHTML = renderMarkdown(turn.content);
+      }
+    }
+  }
+  updateCompactionPill(active.compactedTurns, active.compactedSummary);
+  syncAttachmentsUi();
+  renderSidebar();
+}
+
+function startNewChat(): void {
+  abortActiveGeneration();
+  sessionStore.createNewSession();
+  contextDrawer.setPinnedOpen(false, "chat");
+  renderActiveSession();
   promptEl.focus();
+}
+
+function switchToSession(id: string): void {
+  if (id === sessionStore.getActiveSession().id) return;
+  abortActiveGeneration();
+  const target = sessionStore.selectSession(id);
+  if (!target) return;
+  contextDrawer.setPinnedOpen(false, target.mode);
+  renderActiveSession();
+}
+
+function handleDeleteSession(id: string): void {
+  const deletingActive = id === sessionStore.getActiveSession().id;
+  if (deletingActive) {
+    abortActiveGeneration();
+  }
+  const nextActive = sessionStore.deleteSession(id);
+  if (deletingActive) {
+    contextDrawer.setPinnedOpen(false, nextActive.mode);
+    renderActiveSession();
+  } else {
+    renderSidebar();
+  }
+}
+
+function handleClearAllHistory(): void {
+  abortActiveGeneration();
+  sessionStore.clearAllHistory();
+  contextDrawer.setPinnedOpen(false, "chat");
+  renderActiveSession();
+  promptEl.focus();
+}
+
+stopBtn.addEventListener("click", () => {
+  activeSmoother?.flushAndStop();
+  activeController?.abort();
 });
+attachContextBtn.addEventListener("click", () => contextDrawer.togglePinned(mode));
 
 promptEl.addEventListener("input", () => updateContextBudgetPill());
 promptEl.addEventListener("keydown", (e) => {
@@ -230,10 +345,11 @@ async function streamCompletion(
   messages: ChatMessage[],
   signal: AbortSignal,
   extraMeta: TelemetryMeta = {},
+  ragEnabled = false,
 ): Promise<string | null> {
   updateThinkingPhase(card.body, "Composing response...");
   const res = await apiChatStream(
-    { model, stream: true, max_tokens: 512, repetition_penalty: 1.1, messages },
+    { model, stream: true, max_tokens: 512, repetition_penalty: 1.1, rag: ragEnabled, messages },
     signal,
   );
   if (!res.ok) {
@@ -285,10 +401,16 @@ async function runChatOrRag(
   signal: AbortSignal,
   forceRag: boolean,
 ): Promise<void> {
-  const attachedIds = contextDrawer.getAttachedDocumentIds();
+  const active = sessionStore.getActiveSession();
+  const targetSessionId = active.id;
+  const attachedIds = forceRag
+    ? [...active.ragDocumentIds]
+    : active.attachedFiles.map((f) => f.documentId);
   const useRag = forceRag || attachedIds.length > 0;
   let requestMessages: ChatMessage[];
   let extraMeta: TelemetryMeta = {};
+  let nextSummary = active.compactedSummary;
+  let nextCompactedTurns = active.compactedTurns;
 
   if (useRag) {
     updateThinkingPhase(card.body, "Retrieving context...");
@@ -307,9 +429,13 @@ async function runChatOrRag(
       cacheHit: body.cache_hit ?? "none",
       queueTier: body.queue_tier ?? "consumer",
     };
-    const compacted = buildCompactedMessages(history, ragMaxContextTokens, compactedSummary);
-    compactedSummary = compacted.summary;
-    updateCompactionPill(compacted.compactedTurns);
+    const compacted = buildCompactedMessages(active.messages, ragMaxContextTokens, active.compactedSummary);
+    nextSummary = compacted.summary;
+    nextCompactedTurns = compacted.compactedTurns;
+    sessionStore.setSessionCompaction(targetSessionId, nextSummary, nextCompactedTurns);
+    if (sessionStore.getActiveSession().id === targetSessionId) {
+      updateCompactionPill(nextCompactedTurns, nextSummary);
+    }
     if (chunks.length > 0) {
       renderRagDisclosure(card.timelineHost, chunks, body.queried_peers, "Attached/RAG");
       const systemContext = formatRagSystemContextMessage(chunks);
@@ -324,18 +450,23 @@ async function runChatOrRag(
       requestMessages = [...compacted.messages, { role: "user", content: prompt }];
     }
   } else {
-    const nextHist: ChatMessage[] = [...history, { role: "user", content: prompt }];
-    const compacted = buildCompactedMessages(nextHist, ragMaxContextTokens, compactedSummary);
-    compactedSummary = compacted.summary;
-    updateCompactionPill(compacted.compactedTurns);
+    const nextHist: ChatMessage[] = [...active.messages, { role: "user", content: prompt }];
+    const compacted = buildCompactedMessages(nextHist, ragMaxContextTokens, active.compactedSummary);
+    nextSummary = compacted.summary;
+    nextCompactedTurns = compacted.compactedTurns;
+    sessionStore.setSessionCompaction(targetSessionId, nextSummary, nextCompactedTurns);
+    if (sessionStore.getActiveSession().id === targetSessionId) {
+      updateCompactionPill(nextCompactedTurns, nextSummary);
+    }
     requestMessages = compacted.messages;
   }
 
-  const fullText = await streamCompletion(card, requestMessages, signal, extraMeta);
+  const fullText = await streamCompletion(card, requestMessages, signal, extraMeta, useRag);
   if (fullText !== null) {
-    history.push({ role: "user", content: prompt });
-    if (fullText) history.push({ role: "assistant", content: fullText });
-    persistState();
+    const turns: ChatMessage[] = [{ role: "user", content: prompt }];
+    if (fullText) turns.push({ role: "assistant", content: fullText });
+    sessionStore.appendTurnsToSession(targetSessionId, turns, nextSummary, nextCompactedTurns);
+    renderSidebar();
     updateContextBudgetPill();
   }
 }
@@ -345,10 +476,12 @@ async function runDeepResearch(
   prompt: string,
   signal: AbortSignal,
 ): Promise<void> {
+  const active = sessionStore.getActiveSession();
+  const targetSessionId = active.id;
   const listEl = createResearchTimeline(card.timelineHost);
   updateThinkingPhase(card.body, "Retrieving context...");
   const res = await apiDeepResearchStream(
-    { query: prompt, max_iterations: 3, document_ids: contextDrawer.getAttachedDocumentIds() },
+    { query: prompt, max_iterations: 3, document_ids: [...active.ragDocumentIds] },
     signal,
   );
   if (!res.ok) {
@@ -410,9 +543,16 @@ async function runDeepResearch(
 
   if (finalEventMeta) renderTelemetryStrip(card.strip, finalEventMeta, statusCache);
   if (finalAnswer) {
-    history.push({ role: "user", content: prompt });
-    history.push({ role: "assistant", content: finalAnswer });
-    persistState();
+    sessionStore.appendTurnsToSession(
+      targetSessionId,
+      [
+        { role: "user", content: prompt },
+        { role: "assistant", content: finalAnswer },
+      ],
+      active.compactedSummary,
+      active.compactedTurns,
+    );
+    renderSidebar();
     updateContextBudgetPill();
   }
 }
@@ -425,44 +565,8 @@ function renderWelcomeCard(): void {
 }
 
 function restoreState(): void {
-  let loaded = false;
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as {
-        version?: number;
-        mode?: unknown;
-        compactedSummary?: unknown;
-        history?: Array<{ role?: unknown; content?: unknown }>;
-      };
-      if (parsed && parsed.version === 2) {
-        if (typeof parsed.mode === "string") setMode(parsed.mode);
-        if (typeof parsed.compactedSummary === "string") compactedSummary = parsed.compactedSummary;
-        if (Array.isArray(parsed.history)) {
-          history = parsed.history.filter(
-            (m): m is ChatMessage =>
-              Boolean(m) &&
-              (m.role === "system" || m.role === "user" || m.role === "assistant") &&
-              typeof m.content === "string",
-          );
-          for (const turn of history) {
-            if (turn.role === "user") createUserMessage(messagesEl, turn.content);
-            else if (turn.role === "assistant") {
-              const card = createAssistantCard(messagesEl);
-              card.body.innerHTML = renderMarkdown(turn.content);
-            }
-          }
-          loaded = history.length > 0;
-        }
-      }
-    }
-  } catch {
-    // Ignore malformed localStorage entries
-  }
-  if (!loaded) renderWelcomeCard();
-  contextDrawer.syncVisibility(mode);
-  updateCompactionPill(0);
-  updateContextBudgetPill();
+  sidebar.setCollapsed(sessionStore.isSidebarCollapsed());
+  renderActiveSession();
 }
 
 form.addEventListener("submit", (e) => {
@@ -507,7 +611,12 @@ form.addEventListener("submit", (e) => {
 
 chatAuth.initOnBoot();
 restoreState();
+void sessionStore.hydrate().then((hydrated) => {
+  if (hydrated) {
+    restoreState();
+  }
+});
 void refreshMeta();
-void contextDrawer.refreshDocuments(true);
+void contextDrawer.refreshDocuments(false);
 
 

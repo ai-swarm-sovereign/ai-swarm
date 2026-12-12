@@ -282,6 +282,40 @@ export interface ChatMessage {
   content: string;
 }
 
+export interface AttachedFileRef {
+  documentId: string;
+  filename: string;
+  chunks?: number;
+  compressedBytes?: number;
+  sizeBytes?: number;
+}
+
+export interface CitationRef {
+  sourceId: string;
+  peerId?: string;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  mode: QueryMode;
+  messages: ChatMessage[];
+  attachedFiles: AttachedFileRef[];
+  ragDocumentIds: string[];
+  citations?: CitationRef[];
+  compactedSummary: string;
+  compactedTurns: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PersistedSessionsState {
+  version: 1;
+  activeSessionId: string;
+  sidebarCollapsed?: boolean;
+  sessions: ChatSession[];
+}
+
 export interface ChatCompletionStreamEvent {
   choices?: Array<{ delta?: { content?: string } }>;
   error?: { message?: string };
