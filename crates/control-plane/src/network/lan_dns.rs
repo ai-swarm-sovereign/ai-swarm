@@ -10,8 +10,7 @@ use super::{
     LAN_BEACON_MAGIC,
 };
 use crate::discovery::{DiscoveryError, Result as DiscoveryResult};
-use hickory_resolver::config::{ResolverConfig, ResolverOpts};
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::config::ResolverOpts;
 use hickory_resolver::TokioResolver;
 use protocol::serialization::WIRE_VERSION;
 use protocol::PeerId;
@@ -268,21 +267,23 @@ fn can_bind_local_ip(ip: IpAddr) -> bool {
     std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
-fn build_dns_resolver() -> Result<TokioResolver, String> {
-    match TokioResolver::builder_tokio() {
-        Ok(mut builder) => {
-            *builder.options_mut() = ResolverOpts::default();
-            builder.build().map_err(|e| e.to_string())
-        }
-        Err(_) => {
-            let mut builder = TokioResolver::builder_with_config(
-                ResolverConfig::default(),
-                TokioRuntimeProvider::default(),
-            );
-            *builder.options_mut() = ResolverOpts::default();
-            builder.build().map_err(|e| e.to_string())
-        }
-    }
+pub(super) fn build_dns_resolver_with<F, E>(load_system_builder: F) -> Result<TokioResolver, String>
+where
+    F: FnOnce() -> Result<
+        hickory_resolver::ResolverBuilder<hickory_resolver::net::runtime::TokioRuntimeProvider>,
+        E,
+    >,
+    E: std::fmt::Display,
+{
+    let mut builder = load_system_builder().map_err(|e| {
+        format!("OS DNS configuration unavailable (refusing public DNS fallback): {e}")
+    })?;
+    *builder.options_mut() = ResolverOpts::default();
+    builder.build().map_err(|e| e.to_string())
+}
+
+pub(super) fn build_dns_resolver() -> Result<TokioResolver, String> {
+    build_dns_resolver_with(TokioResolver::builder_tokio)
 }
 impl ControlPlaneNetwork {
     pub(super) fn local_lan_beacon(&self) -> Option<LanBeacon> {

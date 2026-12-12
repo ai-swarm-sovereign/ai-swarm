@@ -2508,3 +2508,123 @@ async fn test_http_body_limits_tiered_and_agent_card_auth_gated() {
     let _ = server.await;
     gateway.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_a2a_task_ids_are_128bit_random_hex_and_duplicate_id_returns_409_conflict() {
+    let worker_cfg = Config {
+        mode: NodeMode::SwarmNode,
+        layers: Some((0, 8)),
+        listen_addr: "127.0.0.1:0".into(),
+        ping_interval_ms: 100,
+        quic_timeout_ms: 2000,
+        probe_environment: false,
+        total_layers: Some(8),
+        generate_tokens: 0,
+        ..Config::default()
+    };
+    let engine: Box<dyn InferenceEngine> = Box::new(MockBackend::new().with_reference_target());
+    let node = Orchestrator::start_with_engine(worker_cfg, engine, EngineKind::Mock)
+        .await
+        .expect("start node");
+
+    let embedder = Arc::new(DeterministicHashEmbedder::new(HASH_EMBEDDING_DIM));
+    let store = LocalVectorStore::new(embedder.id(), HASH_EMBEDDING_DIM);
+    let knowledge = Arc::new(KnowledgeState::new(store));
+
+    let state = HttpApiState::new(
+        node.network().clone(),
+        ClientConfig {
+            total_layers: 8,
+            ..ClientConfig::default()
+        },
+        None,
+        node.drafter(),
+        load_tokenizer(None).expect("tokenizer"),
+        Duration::from_secs(2),
+        16,
+        vec!["swarm-auto".to_string()],
+        node.peer_id().clone(),
+        Some(8),
+        None,
+        None,
+    )
+    .with_knowledge_engine(embedder, Some(knowledge))
+    .with_research_answerer(Some(Arc::new(DeterministicAnswerer)));
+
+    let addr = free_addr();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server = spawn_http_api(state, addr, shutdown_rx);
+    let base_url = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    for _ in 0..40 {
+        if http
+            .get(format!("{base_url}/v1/models"))
+            .send()
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. Auto-generated task IDs use 128-bit CSPRNG hex ("a2a-" + 32 lowercase hex chars).
+    let r1: Value = http
+        .post(format!("{base_url}/v1/a2a/tasks"))
+        .json(&json!({ "query": "First task", "max_iterations": 1 }))
+        .send()
+        .await
+        .expect("auto id 1")
+        .json()
+        .await
+        .unwrap();
+    let r2: Value = http
+        .post(format!("{base_url}/v1/a2a/tasks"))
+        .json(&json!({ "query": "Second task", "max_iterations": 1 }))
+        .send()
+        .await
+        .expect("auto id 2")
+        .json()
+        .await
+        .unwrap();
+    let id1 = r1["id"].as_str().unwrap();
+    let id2 = r2["id"].as_str().unwrap();
+    assert!(id1.starts_with("a2a-"));
+    assert_eq!(id1.len(), 36);
+    assert!(id1[4..]
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_eq!(id2.len(), 36);
+    assert_ne!(id1, id2);
+
+    // 2. Caller-supplied req.id succeeds once, then returns 409 Conflict without overwriting.
+    let first_custom = http
+        .post(format!("{base_url}/v1/a2a/tasks"))
+        .json(&json!({ "id": "caller-task-42", "query": "Original query", "max_iterations": 1 }))
+        .send()
+        .await
+        .expect("first caller id");
+    assert_eq!(first_custom.status().as_u16(), 202);
+
+    let duplicate_custom = http
+        .post(format!("{base_url}/v1/a2a/tasks"))
+        .json(&json!({ "id": "caller-task-42", "query": "Overwrite attempt", "max_iterations": 1 }))
+        .send()
+        .await
+        .expect("duplicate caller id");
+    assert_eq!(duplicate_custom.status().as_u16(), 409);
+
+    // 3. Path separators in caller-supplied req.id are rejected with 400 Bad Request.
+    let bad_id = http
+        .post(format!("{base_url}/v1/a2a/tasks"))
+        .json(&json!({ "id": "../escape", "query": "Bad id", "max_iterations": 1 }))
+        .send()
+        .await
+        .expect("invalid caller id");
+    assert_eq!(bad_id.status().as_u16(), 400);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+    node.shutdown().await;
+}

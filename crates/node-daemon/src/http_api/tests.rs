@@ -2130,7 +2130,10 @@ async fn a2a_task_store_evicts_past_1024_preferring_completed_tasks_and_caps_art
     let store = A2aTaskStore::new();
 
     for i in 0..MAX_A2A_TASKS {
-        let entry = store.create(format!("task-{i}")).await;
+        let entry = store
+            .create(format!("task-{i}"))
+            .await
+            .expect("unique task id");
         if i == 5 {
             // Mark an interior task as completed; it should be evicted before active task-0!
             entry.append_artifact(
@@ -2148,10 +2151,60 @@ async fn a2a_task_store_evicts_past_1024_preferring_completed_tasks_and_caps_art
     assert_eq!(store.len().await, MAX_A2A_TASKS);
 
     // Creating task-1024 must evict completed task-5 rather than active task-0.
-    store.create(format!("task-{MAX_A2A_TASKS}")).await;
+    store
+        .create(format!("task-{MAX_A2A_TASKS}"))
+        .await
+        .expect("unique overflow task id");
     assert_eq!(store.len().await, MAX_A2A_TASKS);
     assert!(store.get("task-5").await.is_none());
     assert!(store.get("task-0").await.is_some());
+}
+
+#[tokio::test]
+async fn a2a_task_store_rejects_duplicate_id_without_overwriting() {
+    use super::a2a::A2aTaskStore;
+
+    let store = A2aTaskStore::new();
+    let first = store
+        .create("custom-task-1".to_string())
+        .await
+        .expect("first create succeeds");
+    first.append_artifact(
+        "original",
+        vec![serde_json::json!({ "type": "text", "text": "keep me" })],
+        serde_json::json!({}),
+    );
+
+    assert!(
+        store.create("custom-task-1".to_string()).await.is_none(),
+        "duplicate A2A task id must be rejected"
+    );
+    let retained = store.get("custom-task-1").await.expect("still present");
+    let snap = retained.snapshot();
+    assert_eq!(snap.artifacts.len(), 1);
+    assert_eq!(snap.artifacts[0].name, "original");
+}
+
+#[test]
+fn csprng_ids_and_session_seeds_are_128bit_hex_and_unpredictable() {
+    let hex_a = random_hex_128();
+    let hex_b = random_hex_128();
+    assert_eq!(hex_a.len(), 32);
+    assert_eq!(hex_b.len(), 32);
+    assert!(hex_a
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert!(hex_b
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_ne!(hex_a, hex_b);
+
+    let comp = completion_id();
+    assert!(comp.starts_with("chatcmpl-"));
+    assert_eq!(comp.len(), "chatcmpl-".len() + 32);
+
+    let seeds: std::collections::HashSet<u64> = (0..16).map(|_| session_seed()).collect();
+    assert_eq!(seeds.len(), 16);
 }
 
 #[tokio::test]

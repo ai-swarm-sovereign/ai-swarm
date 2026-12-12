@@ -51,11 +51,11 @@ function formatToolError(toolName: string, err: unknown): {
   content: [{ type: "text"; text: string }];
 } {
   const detail =
-    err instanceof HarmonySovereignError
-      ? `${err.name}: ${err.message}`
-      : err instanceof Error
-        ? err.message
-        : String(err);
+    err instanceof Error
+      ? err instanceof HarmonySovereignError
+        ? `${err.name}: ${err.message}`
+        : err.message
+      : String(err);
   return {
     isError: true,
     content: [
@@ -115,7 +115,7 @@ export function createSwarmMcpServer(options: SwarmMcpServerOptions = {}): McpSe
 
         const formattedChunks = res.chunks
           .map(
-            (c, idx) =>
+            (c: (typeof res.chunks)[number], idx: number) =>
               `[${idx + 1}] source=${c.sourceId} | peer=${c.peerId} | score=${c.score.toFixed(4)} | hamming=${c.hammingDistance}\n${c.text}`,
           )
           .join("\n\n---\n\n");
@@ -166,7 +166,14 @@ export function createSwarmMcpServer(options: SwarmMcpServerOptions = {}): McpSe
         });
         const subSummary = report.subAnswers
           .map(
-            (sa) =>
+            (sa: {
+              iteration: number;
+              id: string;
+              servedBy: string;
+              tokensUsed: number;
+              latencyMs: number;
+              answer: string;
+            }) =>
               `- [iter ${sa.iteration} #${sa.id}] served_by=${sa.servedBy} (${sa.tokensUsed} tok, ${sa.latencyMs.toFixed(1)}ms): ${sa.answer}`,
           )
           .join("\n");

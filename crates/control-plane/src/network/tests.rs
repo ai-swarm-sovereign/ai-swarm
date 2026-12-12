@@ -714,7 +714,7 @@ fn dns_connected_pruning_tracks_dynamic_membership() {
 #[tokio::test]
 async fn dns_seed_literal_socketaddr_is_supported() {
     let mut resolver_builder = TokioResolver::builder_with_config(
-        ResolverConfig::default(),
+        ResolverConfig::from_parts(None, Vec::new(), Vec::new()),
         TokioRuntimeProvider::default(),
     );
     *resolver_builder.options_mut() = ResolverOpts::default();
@@ -1584,4 +1584,31 @@ fn admission_config_zeroizes_secret_key_on_zeroize_and_drop() {
     // Confirm ZeroizeOnDrop compiles and runs cleanly for AdmissionConfig.
     fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
     assert_zeroize_on_drop::<AdmissionConfig>();
+}
+
+#[test]
+fn build_dns_resolver_never_falls_back_to_public_dns_on_os_config_failure() {
+    use super::lan_dns::build_dns_resolver_with;
+
+    let err = match build_dns_resolver_with(|| {
+        Err::<
+            hickory_resolver::ResolverBuilder<hickory_resolver::net::runtime::TokioRuntimeProvider>,
+            _,
+        >("missing /etc/resolv.conf")
+    }) {
+        Ok(_) => panic!("OS DNS config failure must not fall back to 8.8.8.8"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("refusing public DNS fallback") && err.contains("missing /etc/resolv.conf"),
+        "unexpected error: {err}"
+    );
+
+    let ok = build_dns_resolver_with(|| {
+        Ok::<_, std::convert::Infallible>(TokioResolver::builder_with_config(
+            ResolverConfig::from_parts(None, Vec::new(), Vec::new()),
+            TokioRuntimeProvider::default(),
+        ))
+    });
+    assert!(ok.is_ok());
 }

@@ -5,7 +5,7 @@
 use super::auth::{authorize_and_rate_limit, error_response, resolve_caller_queue_tier};
 use super::rag_research::run_research_for_a2a;
 use super::scheduler::QueueTier;
-use super::{session_seed, unix_now, HttpApiState};
+use super::{random_hex_128, unix_now, HttpApiState};
 use crate::rlm_dispatch::ResearchStreamEvent;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
@@ -214,10 +214,13 @@ impl A2aTaskStore {
         Self::default()
     }
 
-    pub(super) async fn create(&self, id: String) -> Arc<A2aTaskEntry> {
-        let entry = A2aTaskEntry::new(id.clone());
+    pub(super) async fn create(&self, id: String) -> Option<Arc<A2aTaskEntry>> {
         let mut order = self.order.lock().await;
         let mut tasks = self.tasks.lock().await;
+        if tasks.contains_key(&id) {
+            return None;
+        }
+        let entry = A2aTaskEntry::new(id.clone());
         while tasks.len() >= MAX_A2A_TASKS {
             let victim = if let Some(completed_pos) = order.iter().position(|existing_id| {
                 tasks
@@ -235,7 +238,7 @@ impl A2aTaskStore {
         }
         order.push_back(id.clone());
         tasks.insert(id, entry.clone());
-        entry
+        Some(entry)
     }
 
     pub(super) async fn get(&self, id: &str) -> Option<Arc<A2aTaskEntry>> {
@@ -473,15 +476,46 @@ pub(super) async fn create_a2a_task(
             "A2A task request must provide a non-empty query or message.parts[].text".to_string(),
         );
     };
-    let task_id = req
+    let caller_id = req
         .id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("a2a-{:016x}", session_seed()));
-
-    let entry = state.a2a_tasks.create(task_id).await;
+        .map(ToOwned::to_owned);
+    if let Some(ref id) = caller_id {
+        if id.len() > 128 || id.chars().any(|c| c.is_control() || c == '/' || c == '\\') {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "A2A task id must be <= 128 chars without control characters or path separators"
+                    .to_string(),
+            );
+        }
+    }
+    let entry = if let Some(id) = caller_id {
+        let Some(entry) = state.a2a_tasks.create(id.clone()).await else {
+            return error_response(
+                StatusCode::CONFLICT,
+                format!("A2A task '{id}' already exists"),
+            );
+        };
+        entry
+    } else {
+        let mut created = None;
+        for _ in 0..4 {
+            let candidate = format!("a2a-{}", random_hex_128());
+            if let Some(entry) = state.a2a_tasks.create(candidate).await {
+                created = Some(entry);
+                break;
+            }
+        }
+        let Some(entry) = created else {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to allocate unique A2A task id".to_string(),
+            );
+        };
+        entry
+    };
     let stream_now = wants_sse(&headers, None, req.stream);
     let max_iterations = req
         .max_iterations

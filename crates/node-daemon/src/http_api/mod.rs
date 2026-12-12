@@ -836,15 +836,46 @@ pub(super) fn infer_total_layers(peers: &[PeerCapability]) -> Result<Option<u16>
     Ok(inferred)
 }
 
+fn fallback_monotonic_seed() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    nanos
+        ^ COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+pub(super) fn random_hex_128() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        let hi = fallback_monotonic_seed();
+        let lo = fallback_monotonic_seed().wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        bytes[..8].copy_from_slice(&hi.to_le_bytes());
+        bytes[8..].copy_from_slice(&lo.to_le_bytes());
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 pub(super) fn completion_id() -> String {
-    format!("chatcmpl-{:016x}", session_seed())
+    format!("chatcmpl-{}", random_hex_128())
 }
 
 pub(super) fn session_seed() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1)
+    let mut bytes = [0u8; 8];
+    if getrandom::getrandom(&mut bytes).is_ok() {
+        u64::from_le_bytes(bytes)
+    } else {
+        fallback_monotonic_seed()
+    }
 }
 
 pub(super) fn unix_now() -> u64 {
