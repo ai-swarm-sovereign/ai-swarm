@@ -1,4 +1,9 @@
-import { discoverGatewayFromConfig, getEnvVar } from "./config.js";
+import {
+  discoverGatewayFromConfig,
+  getEnvVar,
+  isLoopbackHost,
+  isTruthyEnv,
+} from "./config.js";
 import {
   AuthenticationError,
   GatewayUnavailableError,
@@ -51,6 +56,44 @@ async function extractErrorMessage(response: Response): Promise<{ message: strin
   }
 }
 
+function validateTransportSecurity(
+  baseUrl: string,
+  apiKey: string | undefined,
+  allowInsecureHttp: boolean,
+): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch (cause) {
+    throw new HarmonySovereignError(`Invalid Harmony Sovereign gateway URL: ${baseUrl}`, {
+      code: "invalid_gateway_url",
+      cause,
+    });
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new HarmonySovereignError(
+      `Unsupported gateway URL scheme "${parsed.protocol}"; expected http:// or https://`,
+      { code: "invalid_gateway_url" },
+    );
+  }
+  if (!apiKey || parsed.protocol !== "http:") {
+    return;
+  }
+  if (isLoopbackHost(parsed.hostname)) {
+    return;
+  }
+  if (!allowInsecureHttp) {
+    throw new HarmonySovereignError(
+      `Refusing to send Bearer apiKey over cleartext http:// to non-loopback host "${parsed.hostname}". ` +
+        `Use https:// or pass allowInsecureHttp: true (or set HARMONY_ALLOW_INSECURE_HTTP=1) to override.`,
+      { code: "insecure_http_bearer" },
+    );
+  }
+  console.warn(
+    `[@harmony-sovereign/sdk] WARNING: Sending Bearer apiKey over cleartext http:// to non-loopback host "${parsed.hostname}" because allowInsecureHttp is enabled.`,
+  );
+}
+
 export class HttpTransport {
   public readonly baseUrl: string;
   private readonly apiKey?: string;
@@ -75,6 +118,9 @@ export class HttpTransport {
       getEnvVar("HARMONY_API_KEY") ||
       discovered.apiKey ||
       undefined;
+    const allowInsecureHttp =
+      options.allowInsecureHttp ?? isTruthyEnv("HARMONY_ALLOW_INSECURE_HTTP");
+    validateTransportSecurity(this.baseUrl, this.apiKey, allowInsecureHttp);
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.maxRetries = options.maxRetries ?? 2;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? 200;

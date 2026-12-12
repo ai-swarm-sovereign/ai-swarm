@@ -4,6 +4,14 @@ from .client import (
     AsyncHarmonySovereignClient,
     HarmonySovereignClient,
 )
+from .config import (
+    DiscoveredGatewayConfig,
+    discover_gateway_from_config,
+    is_loopback_host,
+    normalize_gateway_url,
+    parse_node_profile_api_token,
+    parse_swarm_config_toml,
+)
 from .errors import (
     AuthenticationError,
     GatewayUnavailableError,
@@ -44,6 +52,12 @@ from .receipts import ReceiptsResource, build_work_receipt_signing_payload
 __all__ = [
     "HarmonySovereignClient",
     "AsyncHarmonySovereignClient",
+    "DiscoveredGatewayConfig",
+    "discover_gateway_from_config",
+    "is_loopback_host",
+    "normalize_gateway_url",
+    "parse_node_profile_api_token",
+    "parse_swarm_config_toml",
     "HarmonySovereignError",
     "AuthenticationError",
     "CacheHitKind",

@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AuthenticationError,
   GatewayUnavailableError,
@@ -10,6 +10,8 @@ import {
   HarmonySovereignError,
   RateLimitError,
   ReceiptVerificationError,
+  discoverGatewayFromConfig,
+  isLoopbackHost,
   type ResearchEvent,
 } from "../src/index.js";
 
@@ -53,6 +55,14 @@ const vectorsPath = resolve(__dirname, "../../test-vectors/work_receipt_vectors.
 const vectors: TestVectors = JSON.parse(readFileSync(vectorsPath, "utf-8"));
 
 const activeServers: Array<() => Promise<void>> = [];
+const HARMONY_ENV_KEYS = [
+  "HARMONY_URL",
+  "HARMONY_GATEWAY_URL",
+  "HARMONY_API_KEY",
+  "HARMONY_DATA_DIR",
+  "HARMONY_ALLOW_INSECURE_HTTP",
+] as const;
+let savedEnvSnapshot: Record<string, string | undefined> = {};
 
 async function startMockServer(
   handler: (req: IncomingMessage, res: ServerResponse) => void,
@@ -74,7 +84,23 @@ async function startMockServer(
   return `http://127.0.0.1:${addr.port}`;
 }
 
+beforeEach(() => {
+  savedEnvSnapshot = {};
+  for (const key of HARMONY_ENV_KEYS) {
+    savedEnvSnapshot[key] = process.env[key];
+    delete process.env[key];
+  }
+});
+
 afterEach(async () => {
+  for (const key of HARMONY_ENV_KEYS) {
+    const prev = savedEnvSnapshot[key];
+    if (prev !== undefined) {
+      process.env[key] = prev;
+    } else {
+      delete process.env[key];
+    }
+  }
   while (activeServers.length > 0) {
     const close = activeServers.pop();
     if (close) {
@@ -871,5 +897,152 @@ describe("@harmony-sovereign/sdk gateway HTTP, retries, SSE, and cluster telemet
 
     const explicitClient = new HarmonySovereignClient({ baseUrl: "http://127.0.0.1:9555", dataDir: tempDir });
     expect(explicitClient.baseUrl).toBe("http://127.0.0.1:9555");
+  });
+
+  it("discovers api_token from node-profile.json and guards non-loopback http:// Bearer auth (HARM-SEC-022)", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "harmony-sdk-sec022-"));
+    activeServers.push(async () => {
+      rmSync(tempDir, { recursive: true, force: true });
+    });
+
+    const prevEnv = {
+      HARMONY_URL: process.env["HARMONY_URL"],
+      HARMONY_GATEWAY_URL: process.env["HARMONY_GATEWAY_URL"],
+      HARMONY_API_KEY: process.env["HARMONY_API_KEY"],
+      HARMONY_ALLOW_INSECURE_HTTP: process.env["HARMONY_ALLOW_INSECURE_HTTP"],
+    };
+    delete process.env["HARMONY_URL"];
+    delete process.env["HARMONY_GATEWAY_URL"];
+    delete process.env["HARMONY_API_KEY"];
+    delete process.env["HARMONY_ALLOW_INSECURE_HTTP"];
+    activeServers.push(async () => {
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v !== undefined) process.env[k] = v;
+        else delete process.env[k];
+      }
+    });
+
+    let seenAuth = "";
+    const gatewayUrl = await startMockServer((req, res) => {
+      seenAuth = req.headers.authorization ?? "";
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          query: "sec022",
+          embedder_id: "hash-v1-256",
+          query_lsh_signature: "01",
+          top_k: 5,
+          queried_peers: 1,
+          latency_ms: 1.0,
+          chunks: [],
+          answer: null,
+        }),
+      );
+    });
+    const gatewayPort = new URL(gatewayUrl).port;
+
+    // 1. Placeholder api_token in node-profile.json is ignored.
+    writeFileSync(
+      join(tempDir, "node-profile.json"),
+      JSON.stringify({ schema_version: 1, api_token: "your_api_key_here" }),
+      "utf8",
+    );
+    expect(discoverGatewayFromConfig(tempDir)).toEqual({});
+
+    // 2. Real api_token in node-profile.json without config.toml is discovered.
+    writeFileSync(
+      join(tempDir, "node-profile.json"),
+      JSON.stringify({ schema_version: 1, api_token: "profile-secret-token" }),
+      "utf8",
+    );
+    expect(discoverGatewayFromConfig(tempDir)).toEqual({ apiKey: "profile-secret-token" });
+
+    // 3. config.toml (without api_key, matching SavedSwarmConfig) + node-profile.json resolves URL + api_token.
+    writeFileSync(
+      join(tempDir, "config.toml"),
+      `role = "gateway_worker"\nhttp_listen_addr = "0.0.0.0:${gatewayPort}"\n`,
+      "utf8",
+    );
+    expect(discoverGatewayFromConfig(tempDir)).toEqual({
+      gatewayUrl: `http://127.0.0.1:${gatewayPort}`,
+      apiKey: "profile-secret-token",
+    });
+    const profileClient = new HarmonySovereignClient({ dataDir: tempDir });
+    await profileClient.rag.query({ query: "sec022" });
+    expect(seenAuth).toBe("Bearer profile-secret-token");
+
+    // 4. worker_only config.toml ignores node-profile.json api_token.
+    writeFileSync(
+      join(tempDir, "config.toml"),
+      `role = "worker_only"\nhttp_listen_addr = "127.0.0.1:${gatewayPort}"\n`,
+      "utf8",
+    );
+    expect(discoverGatewayFromConfig(tempDir)).toEqual({});
+
+    // 5. Loopback vs non-loopback http:// Bearer guard.
+    expect(isLoopbackHost("127.0.0.1")).toBe(true);
+    expect(isLoopbackHost("127.0.1.1")).toBe(true);
+    expect(isLoopbackHost("localhost")).toBe(true);
+    expect(isLoopbackHost("[::1]")).toBe(true);
+    expect(isLoopbackHost("::1")).toBe(true);
+    expect(isLoopbackHost("192.168.1.25")).toBe(false);
+    expect(isLoopbackHost("gateway.example.com")).toBe(false);
+
+    expect(
+      () => new HarmonySovereignClient({ baseUrl: "http://gateway.example.com:8787", apiKey: "tok" }),
+    ).toThrowError(HarmonySovereignError);
+    expect(
+      () => new HarmonySovereignClient({ baseUrl: "http://192.168.1.25:8787", apiKey: "tok" }),
+    ).toThrowError(/insecure_http_bearer|allowInsecureHttp/);
+
+    // Loopback http:// + apiKey, https:// + apiKey, and non-loopback http:// without apiKey are allowed.
+    expect(
+      () => new HarmonySovereignClient({ baseUrl: "http://localhost:8787", apiKey: "tok" }),
+    ).not.toThrow();
+    expect(
+      () => new HarmonySovereignClient({ baseUrl: "http://[::1]:8787", apiKey: "tok" }),
+    ).not.toThrow();
+    expect(
+      () => new HarmonySovereignClient({ baseUrl: "https://gateway.example.com:8787", apiKey: "tok" }),
+    ).not.toThrow();
+    expect(
+      () => new HarmonySovereignClient({ baseUrl: "http://gateway.example.com:8787" }),
+    ).not.toThrow();
+
+    // allowInsecureHttp: true and HARMONY_ALLOW_INSECURE_HTTP=1 permit override with warning.
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(
+        () =>
+          new HarmonySovereignClient({
+            baseUrl: "http://gateway.example.com:8787",
+            apiKey: "tok",
+            allowInsecureHttp: true,
+          }),
+      ).not.toThrow();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+
+      process.env["HARMONY_ALLOW_INSECURE_HTTP"] = "1";
+      expect(
+        () =>
+          new HarmonySovereignClient({
+            baseUrl: "http://gateway.example.com:8787",
+            apiKey: "tok",
+          }),
+      ).not.toThrow();
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+
+      // Explicit allowInsecureHttp: false overrides HARMONY_ALLOW_INSECURE_HTTP=1.
+      expect(
+        () =>
+          new HarmonySovereignClient({
+            baseUrl: "http://gateway.example.com:8787",
+            apiKey: "tok",
+            allowInsecureHttp: false,
+          }),
+      ).toThrowError(HarmonySovereignError);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

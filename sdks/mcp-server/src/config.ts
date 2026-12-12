@@ -1,7 +1,9 @@
-import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parseSwarmConfigToml, type DiscoveredGatewayConfig } from "@harmony-sovereign/sdk";
+import {
+  discoverGatewayFromConfig as sdkDiscoverGatewayFromConfig,
+  type DiscoveredGatewayConfig,
+} from "@harmony-sovereign/sdk";
 
 /**
  * Resolve the root Harmony Sovereign data directory (`dataDir` -> `HARMONY_DATA_DIR` -> `~/.harmony`).
@@ -19,14 +21,10 @@ export function resolveRootDataDir(dataDir?: string): string {
 }
 
 /**
- * Read strictly `<rootDataDir>/config.toml` (ignoring `<rootDataDir>/nodes/port-*`)
- * to resolve the active Gateway HTTP endpoint and optional Bearer token.
+ * Read strictly `<rootDataDir>/config.toml` and `<rootDataDir>/node-profile.json`
+ * (`api_token`), ignoring `<rootDataDir>/nodes/port-*`, to resolve the active Gateway
+ * HTTP endpoint and optional Bearer token.
  */
 export function discoverGatewayFromConfig(dataDir?: string): DiscoveredGatewayConfig {
-  try {
-    const raw = readFileSync(join(resolveRootDataDir(dataDir), "config.toml"), "utf8");
-    return parseSwarmConfigToml(raw);
-  } catch {
-    return {};
-  }
+  return sdkDiscoverGatewayFromConfig(resolveRootDataDir(dataDir));
 }

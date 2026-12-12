@@ -4,13 +4,22 @@ import asyncio
 import base64
 import json
 import time
+import warnings
 from collections.abc import AsyncIterator, Iterator, Sequence
+from pathlib import Path
 from types import TracebackType
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
+from .config import (
+    DiscoveredGatewayConfig,
+    discover_gateway_from_config,
+    get_env_var,
+    is_loopback_host,
+    is_truthy_env,
+)
 from .errors import (
     AuthenticationError,
     GatewayUnavailableError,
@@ -79,12 +88,82 @@ def _raise_for_error(status_code: int, text: str) -> None:
     raise HarmonySovereignError(message, status_code=status_code, code=code)
 
 
+def _validate_transport_security(
+    base_url: str,
+    api_key: str | None,
+    allow_insecure_http: bool,
+) -> str:
+    normalized = base_url.strip().rstrip("/")
+    try:
+        parsed = urlsplit(normalized)
+    except ValueError as exc:
+        raise HarmonySovereignError(
+            f"Invalid Harmony Sovereign gateway URL: {base_url}",
+            code="invalid_gateway_url",
+        ) from exc
+
+    scheme = parsed.scheme.lower()
+    if not scheme or not parsed.hostname:
+        raise HarmonySovereignError(
+            f"Invalid Harmony Sovereign gateway URL: {base_url}",
+            code="invalid_gateway_url",
+        )
+    if scheme not in {"http", "https"}:
+        raise HarmonySovereignError(
+            f'Unsupported gateway URL scheme "{scheme}://"; expected http:// or https://',
+            code="invalid_gateway_url",
+        )
+    if api_key is not None and scheme == "http" and not is_loopback_host(parsed.hostname):
+        if not allow_insecure_http:
+            raise HarmonySovereignError(
+                f'Refusing to send Bearer api_key over cleartext http:// to non-loopback host '
+                f'"{parsed.hostname}". Use https:// or pass allow_insecure_http=True '
+                f"(or set HARMONY_ALLOW_INSECURE_HTTP=1) to override.",
+                code="insecure_http_bearer",
+            )
+        warnings.warn(
+            f'Sending Bearer api_key over cleartext http:// to non-loopback host '
+            f'"{parsed.hostname}" because allow_insecure_http is enabled.',
+            UserWarning,
+            stacklevel=4,
+        )
+    return normalized
+
+
+def _resolve_client_connection(
+    *,
+    base_url: str | None,
+    api_key: str | None,
+    data_dir: str | Path | None,
+    allow_insecure_http: bool | None,
+) -> tuple[str, str | None, bool]:
+    explicit_url = base_url.strip() if base_url and base_url.strip() else None
+    env_url = get_env_var("HARMONY_URL") or get_env_var("HARMONY_GATEWAY_URL")
+    discovered = (
+        discover_gateway_from_config(data_dir)
+        if explicit_url is None and env_url is None
+        else DiscoveredGatewayConfig()
+    )
+    resolved_base_url = (
+        explicit_url or env_url or discovered.gateway_url or "http://127.0.0.1:8787"
+    )
+    explicit_key = api_key.strip() if api_key and api_key.strip() else None
+    resolved_api_key = explicit_key or get_env_var("HARMONY_API_KEY") or discovered.api_key
+    resolved_allow_insecure = (
+        allow_insecure_http
+        if allow_insecure_http is not None
+        else is_truthy_env("HARMONY_ALLOW_INSECURE_HTTP")
+    )
+    return (resolved_base_url, resolved_api_key, resolved_allow_insecure)
+
+
 class _SyncHttpTransport:
     def __init__(
         self,
         *,
         base_url: str,
         api_key: str | None,
+        allow_insecure_http: bool = False,
         timeout_s: float,
         max_retries: int,
         retry_base_delay_s: float,
@@ -93,8 +172,8 @@ class _SyncHttpTransport:
         keepalive_expiry_s: float,
         http_client: httpx.Client | None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
         self.api_key = api_key.strip() if api_key and api_key.strip() else None
+        self.base_url = _validate_transport_security(base_url, self.api_key, allow_insecure_http)
         self.max_retries = max(0, max_retries)
         self.retry_base_delay_s = max(0.0, retry_base_delay_s)
         self._owns_client = http_client is None
@@ -171,6 +250,7 @@ class _AsyncHttpTransport:
         *,
         base_url: str,
         api_key: str | None,
+        allow_insecure_http: bool = False,
         timeout_s: float,
         max_retries: int,
         retry_base_delay_s: float,
@@ -179,8 +259,8 @@ class _AsyncHttpTransport:
         keepalive_expiry_s: float,
         http_client: httpx.AsyncClient | None,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
         self.api_key = api_key.strip() if api_key and api_key.strip() else None
+        self.base_url = _validate_transport_security(base_url, self.api_key, allow_insecure_http)
         self.max_retries = max(0, max_retries)
         self.retry_base_delay_s = max(0.0, retry_base_delay_s)
         self._owns_client = http_client is None
@@ -598,8 +678,10 @@ class HarmonySovereignClient:
     def __init__(
         self,
         *,
-        base_url: str = "http://127.0.0.1:8000",
+        base_url: str | None = None,
         api_key: str | None = None,
+        data_dir: str | Path | None = None,
+        allow_insecure_http: bool | None = None,
         timeout_s: float = 30.0,
         max_retries: int = 2,
         retry_base_delay_s: float = 0.2,
@@ -608,9 +690,16 @@ class HarmonySovereignClient:
         keepalive_expiry_s: float = 30.0,
         http_client: httpx.Client | None = None,
     ) -> None:
-        self._transport = _SyncHttpTransport(
+        resolved_base_url, resolved_api_key, resolved_allow_insecure = _resolve_client_connection(
             base_url=base_url,
             api_key=api_key,
+            data_dir=data_dir,
+            allow_insecure_http=allow_insecure_http,
+        )
+        self._transport = _SyncHttpTransport(
+            base_url=resolved_base_url,
+            api_key=resolved_api_key,
+            allow_insecure_http=resolved_allow_insecure,
             timeout_s=timeout_s,
             max_retries=max_retries,
             retry_base_delay_s=retry_base_delay_s,
@@ -619,6 +708,7 @@ class HarmonySovereignClient:
             keepalive_expiry_s=keepalive_expiry_s,
             http_client=http_client,
         )
+        self.base_url = self._transport.base_url
         self.rag = SyncRagResource(self._transport)
         self.research = SyncResearchResource(self._transport)
         self.receipts = ReceiptsResource()
@@ -645,8 +735,10 @@ class AsyncHarmonySovereignClient:
     def __init__(
         self,
         *,
-        base_url: str = "http://127.0.0.1:8000",
+        base_url: str | None = None,
         api_key: str | None = None,
+        data_dir: str | Path | None = None,
+        allow_insecure_http: bool | None = None,
         timeout_s: float = 30.0,
         max_retries: int = 2,
         retry_base_delay_s: float = 0.2,
@@ -655,9 +747,16 @@ class AsyncHarmonySovereignClient:
         keepalive_expiry_s: float = 30.0,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
-        self._transport = _AsyncHttpTransport(
+        resolved_base_url, resolved_api_key, resolved_allow_insecure = _resolve_client_connection(
             base_url=base_url,
             api_key=api_key,
+            data_dir=data_dir,
+            allow_insecure_http=allow_insecure_http,
+        )
+        self._transport = _AsyncHttpTransport(
+            base_url=resolved_base_url,
+            api_key=resolved_api_key,
+            allow_insecure_http=resolved_allow_insecure,
             timeout_s=timeout_s,
             max_retries=max_retries,
             retry_base_delay_s=retry_base_delay_s,
@@ -666,6 +765,7 @@ class AsyncHarmonySovereignClient:
             keepalive_expiry_s=keepalive_expiry_s,
             http_client=http_client,
         )
+        self.base_url = self._transport.base_url
         self.rag = AsyncRagResource(self._transport)
         self.research = AsyncResearchResource(self._transport)
         self.receipts = ReceiptsResource()

@@ -5,10 +5,12 @@ export type QueueTier = "contributor" | "consumer";
 export interface HarmonySovereignClientOptions {
   /** Base URL of the Harmony Sovereign gateway (defaults to `HARMONY_URL`, root `~/.harmony/config.toml`, or `"http://127.0.0.1:8787"`). */
   baseUrl?: string;
-  /** Optional Bearer API key sent in `Authorization: Bearer <apiKey>`. */
+  /** Optional Bearer API key sent in `Authorization: Bearer <apiKey>` (defaults to `HARMONY_API_KEY` or root `~/.harmony/{config.toml,node-profile.json}`). */
   apiKey?: string;
-  /** Optional root Harmony Sovereign data directory overriding `~/.harmony` for `config.toml` discovery. */
+  /** Optional root Harmony Sovereign data directory overriding `~/.harmony` for `config.toml` and `node-profile.json` discovery. */
   dataDir?: string;
+  /** Allow sending `Authorization: Bearer` over cleartext `http://` to non-loopback hosts (default: `false`, or `HARMONY_ALLOW_INSECURE_HTTP=1`). */
+  allowInsecureHttp?: boolean;
   /** Default request timeout in milliseconds (default: `30000`). */
   timeoutMs?: number;
   /** Maximum automatic retries on transient HTTP 429/502/503/504 responses (default: `2`). */

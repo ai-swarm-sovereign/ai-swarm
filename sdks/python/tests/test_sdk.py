@@ -16,10 +16,24 @@ from harmony_sovereign import (
     HarmonySovereignError,
     RateLimitError,
     ReceiptVerificationError,
+    discover_gateway_from_config,
+    is_loopback_host,
 )
 
 VECTORS_PATH = Path(__file__).resolve().parents[2] / "test-vectors" / "work_receipt_vectors.json"
 VECTORS: dict[str, Any] = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_harmony_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for env_name in (
+        "HARMONY_URL",
+        "HARMONY_GATEWAY_URL",
+        "HARMONY_API_KEY",
+        "HARMONY_DATA_DIR",
+        "HARMONY_ALLOW_INSECURE_HTTP",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
 
 
 def test_work_receipt_golden_vectors_and_file_aggregation(tmp_path: Path) -> None:
@@ -69,7 +83,7 @@ def test_work_receipt_golden_vectors_and_file_aggregation(tmp_path: Path) -> Non
 
 @respx.mock
 def test_sync_client_rag_retries_errors_and_cluster_telemetry() -> None:
-    base_url = "http://gateway.test:8000"
+    base_url = "https://gateway.test:8000"
 
     rag_route = respx.post(f"{base_url}/v1/rag/query").mock(
         side_effect=[
@@ -209,7 +223,7 @@ def test_error_mapping_hierarchy() -> None:
 
 @respx.mock
 async def test_async_client_deep_research_and_sse_stream() -> None:
-    base_url = "http://async-gateway.test:8000"
+    base_url = "https://async-gateway.test:8000"
 
     sse_payload = (
         'data: {"type":"iteration_start","iteration":0,"max_iterations":2,'
@@ -714,5 +728,144 @@ async def test_sync_and_async_rag_document_crud_document_ids_progress_sse_and_cl
         ]
         assert [ev.type for ev in events] == ["progress", "final_answer"]
         assert events[1].type == "final_answer" and events[1].parametric_fallback is True
+
+
+@respx.mock
+async def test_python_sdk_config_discovery_and_non_loopback_http_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for env_name in (
+        "HARMONY_URL",
+        "HARMONY_GATEWAY_URL",
+        "HARMONY_API_KEY",
+        "HARMONY_DATA_DIR",
+        "HARMONY_ALLOW_INSECURE_HTTP",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    # 1. Placeholder api_token in node-profile.json is ignored.
+    (tmp_path / "node-profile.json").write_text(
+        json.dumps({"schema_version": 1, "api_token": "your_api_key_here"}),
+        encoding="utf-8",
+    )
+    cfg = discover_gateway_from_config(tmp_path)
+    assert cfg.gateway_url is None and cfg.api_key is None
+
+    # 2. Valid api_token in node-profile.json without config.toml is discovered.
+    (tmp_path / "node-profile.json").write_text(
+        json.dumps({"schema_version": 1, "api_token": "py-profile-token"}),
+        encoding="utf-8",
+    )
+    cfg = discover_gateway_from_config(tmp_path)
+    assert cfg.gateway_url is None and cfg.api_key == "py-profile-token"
+
+    # 3. config.toml (without api_key) + node-profile.json resolves URL + api_token.
+    (tmp_path / "config.toml").write_text(
+        'role = "gateway_worker"\nhttp_listen_addr = "0.0.0.0:8899"\n',
+        encoding="utf-8",
+    )
+    cfg = discover_gateway_from_config(tmp_path)
+    assert cfg.gateway_url == "http://127.0.0.1:8899"
+    assert cfg.api_key == "py-profile-token"
+
+    seen_auth: list[str] = []
+
+    def handle_rag(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers.get("authorization", ""))
+        return httpx.Response(
+            200,
+            json={
+                "query": "cfg",
+                "embedder_id": "hash-v1-256",
+                "query_lsh_signature": "01",
+                "top_k": 5,
+                "queried_peers": 1,
+                "latency_ms": 1.0,
+                "chunks": [],
+                "answer": None,
+            },
+        )
+
+    respx.post("http://127.0.0.1:8899/v1/rag/query").mock(side_effect=handle_rag)
+
+    with HarmonySovereignClient(data_dir=tmp_path) as sync_client:
+        assert sync_client.base_url == "http://127.0.0.1:8899"
+        sync_client.rag.query("cfg")
+
+    async with AsyncHarmonySovereignClient(data_dir=tmp_path) as async_client:
+        assert async_client.base_url == "http://127.0.0.1:8899"
+        await async_client.rag.query("cfg")
+
+    assert seen_auth == ["Bearer py-profile-token", "Bearer py-profile-token"]
+
+    # 4. HARMONY_URL and HARMONY_API_KEY take precedence over config files.
+    monkeypatch.setenv("HARMONY_URL", "https://override.example:8443")
+    monkeypatch.setenv("HARMONY_API_KEY", "env-override-token")
+    with HarmonySovereignClient(data_dir=tmp_path) as env_client:
+        assert env_client.base_url == "https://override.example:8443"
+    monkeypatch.delenv("HARMONY_URL")
+    monkeypatch.delenv("HARMONY_API_KEY")
+
+    # 5. worker_only config.toml ignores node-profile.json api_token.
+    (tmp_path / "config.toml").write_text(
+        'role = "worker_only"\nhttp_listen_addr = "127.0.0.1:8899"\n',
+        encoding="utf-8",
+    )
+    cfg = discover_gateway_from_config(tmp_path)
+    assert cfg.gateway_url is None and cfg.api_key is None
+
+    # 6. Loopback vs non-loopback http:// Bearer guard (sync + async).
+    assert is_loopback_host("127.0.0.1") is True
+    assert is_loopback_host("127.0.1.1") is True
+    assert is_loopback_host("localhost") is True
+    assert is_loopback_host("[::1]") is True
+    assert is_loopback_host("192.168.1.50") is False
+    assert is_loopback_host("gateway.example.com") is False
+
+    for bad_url in ("http://gateway.example.com:8787", "http://192.168.1.50:8787"):
+        with pytest.raises(HarmonySovereignError) as sync_exc:
+            HarmonySovereignClient(base_url=bad_url, api_key="secret")
+        assert sync_exc.value.code == "insecure_http_bearer"
+
+        with pytest.raises(HarmonySovereignError) as async_exc:
+            AsyncHarmonySovereignClient(base_url=bad_url, api_key="secret")
+        assert async_exc.value.code == "insecure_http_bearer"
+
+    # Loopback http:// + api_key, https:// + api_key, and unauthenticated http:// succeed.
+    with HarmonySovereignClient(base_url="http://localhost:8787", api_key="secret"):
+        pass
+    with HarmonySovereignClient(base_url="http://[::1]:8787", api_key="secret"):
+        pass
+    with HarmonySovereignClient(base_url="https://gateway.example.com:8787", api_key="secret"):
+        pass
+    with HarmonySovereignClient(base_url="http://gateway.example.com:8787"):
+        pass
+
+    # allow_insecure_http=True and HARMONY_ALLOW_INSECURE_HTTP=1 permit override with warning.
+    with pytest.warns(UserWarning, match="cleartext http://"):
+        with HarmonySovereignClient(
+            base_url="http://gateway.example.com:8787",
+            api_key="secret",
+            allow_insecure_http=True,
+        ):
+            pass
+
+    monkeypatch.setenv("HARMONY_ALLOW_INSECURE_HTTP", "1")
+    with pytest.warns(UserWarning, match="cleartext http://"):
+        async with AsyncHarmonySovereignClient(
+            base_url="http://gateway.example.com:8787",
+            api_key="secret",
+        ):
+            pass
+
+    # Explicit allow_insecure_http=False overrides HARMONY_ALLOW_INSECURE_HTTP=1.
+    with pytest.raises(HarmonySovereignError) as override_exc:
+        HarmonySovereignClient(
+            base_url="http://gateway.example.com:8787",
+            api_key="secret",
+            allow_insecure_http=False,
+        )
+    assert override_exc.value.code == "insecure_http_bearer"
+
 
 

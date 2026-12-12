@@ -6,10 +6,12 @@ import { discoverGatewayFromConfig } from "./config.js";
 export interface SwarmMcpServerOptions {
   /** Base URL of the Harmony Sovereign gateway (defaults to `HARMONY_URL`, `HARMONY_GATEWAY_URL`, root `~/.harmony/config.toml`, or `http://127.0.0.1:8787`). */
   gatewayUrl?: string;
-  /** Optional Bearer API key (defaults to `HARMONY_API_KEY` or root `~/.harmony/config.toml`). */
+  /** Optional Bearer API key (defaults to `HARMONY_API_KEY` or root `~/.harmony/{config.toml,node-profile.json}`). */
   apiKey?: string;
-  /** Optional root Harmony Sovereign data directory overriding `~/.harmony` for `config.toml` discovery. */
+  /** Optional root Harmony Sovereign data directory overriding `~/.harmony` for `config.toml` and `node-profile.json` discovery. */
   dataDir?: string;
+  /** Allow sending Bearer `apiKey` over cleartext `http://` to non-loopback hosts (default: `false`, or `HARMONY_ALLOW_INSECURE_HTTP=1`). */
+  allowInsecureHttp?: boolean;
   /** Optional SDK request timeout in milliseconds. */
   timeoutMs?: number;
   /** Optional retry count on transient 429/503 gateway errors. */
@@ -38,6 +40,7 @@ export function resolveSwarmClient(options: SwarmMcpServerOptions = {}): Harmony
     baseUrl: gatewayUrl,
     apiKey,
     dataDir: options.dataDir,
+    allowInsecureHttp: options.allowInsecureHttp,
     timeoutMs: options.timeoutMs,
     maxRetries: options.maxRetries,
   });

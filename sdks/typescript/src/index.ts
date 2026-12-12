@@ -6,7 +6,9 @@ export {
 } from "./client.js";
 export {
   discoverGatewayFromConfig,
+  isLoopbackHost,
   normalizeGatewayUrl,
+  parseNodeProfileApiToken,
   parseSwarmConfigToml,
   type DiscoveredGatewayConfig,
 } from "./config.js";

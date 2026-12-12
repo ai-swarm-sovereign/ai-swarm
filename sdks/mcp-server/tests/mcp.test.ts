@@ -504,7 +504,23 @@ describe("@harmony-sovereign/mcp-server", () => {
     const fallbackClient = resolveSwarmClient({ dataDir: tempDir });
     expect(fallbackClient.baseUrl).toBe("http://127.0.0.1:8787");
 
-    // Root ~/.harmony/config.toml with GatewayWorker resolves endpoint + token.
+    // Root ~/.harmony/config.toml (without api_key) + node-profile.json (api_token) resolves endpoint + token.
+    writeFileSync(
+      join(tempDir, "config.toml"),
+      `schema_version = 1\nrole = "gateway_worker"\nhttp_listen_addr = "0.0.0.0:${gatewayPort}"\n\n[model_source]\nkind = "hugging_face"\nrepo_id = "Qwen/Qwen2.5-1.5B-Instruct"\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(tempDir, "node-profile.json"),
+      JSON.stringify({ schema_version: 1, api_token: "root-profile-token" }),
+      "utf8",
+    );
+    expect(discoverGatewayFromConfig(tempDir)).toEqual({
+      gatewayUrl: `http://127.0.0.1:${gatewayPort}`,
+      apiKey: "root-profile-token",
+    });
+
+    // Root config.toml api_key overrides node-profile.json when present.
     writeFileSync(
       join(tempDir, "config.toml"),
       `schema_version = 1\nrole = "gateway_worker"\nhttp_listen_addr = "0.0.0.0:${gatewayPort}"\napi_key = "root-cfg-token"\n\n[model_source]\nkind = "hugging_face"\nrepo_id = "Qwen/Qwen2.5-1.5B-Instruct"\n`,
