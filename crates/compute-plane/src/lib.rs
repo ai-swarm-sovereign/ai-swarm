@@ -54,8 +54,8 @@ pub use speculation::{
     verify_disco_candidates, ProgressiveSpeculationPolicy, SpeculationContext, SpeculationPolicy,
 };
 pub use tokenizer::{
-    load_tokenizer, load_tokenizer_with_security, ByteFallbackTokenizer, ChatPromptFormat,
-    HfJsonTokenizer, SwarmTokenizer,
+    load_tokenizer, load_tokenizer_with_security, sanitize_chat_control_tokens,
+    ByteFallbackTokenizer, ChatPromptFormat, HfJsonTokenizer, SwarmTokenizer,
 };
 
 use thiserror::Error;

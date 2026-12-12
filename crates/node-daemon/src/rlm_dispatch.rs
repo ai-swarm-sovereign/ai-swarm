@@ -49,11 +49,17 @@ pub fn isolate_sub_agent_sections(
     chunks
         .iter()
         .map(|chunk| {
-            let source_id = chunk.source_id.trim().to_string();
+            let source_id = crate::rag::sanitize_untrusted_rag_text(chunk.source_id.trim());
+            let clean_chunk = knowledge_plane::RetrievedChunk {
+                peer_id: chunk.peer_id.clone(),
+                source_id: source_id.clone(),
+                text: crate::rag::sanitize_untrusted_rag_text(&chunk.text),
+                score: chunk.score,
+            };
             let alias = aliases.register(&source_id);
             let assembled = knowledge_plane::prune_and_order_u_curve(
                 question,
-                std::slice::from_ref(chunk),
+                std::slice::from_ref(&clean_chunk),
                 &|_| None,
                 &|s| s.split_whitespace().count(),
                 budget,
@@ -63,7 +69,7 @@ pub fn isolate_sub_agent_sections(
                 .into_iter()
                 .next()
                 .map(|p| p.formatted_block)
-                .unwrap_or_else(|| chunk.text.clone());
+                .unwrap_or_else(|| clean_chunk.text.clone());
             // Strip `[Doc <hash> | <filename>]\n` line so raw hex hashes are not leaked into sub-agent prompts.
             let stripped = raw_block
                 .split_once('\n')
@@ -75,7 +81,10 @@ pub fn isolate_sub_agent_sections(
             } else {
                 knowledge_plane::CitationAliasRegistry::format_prompt_chunk(alias, stripped)
             };
-            (source_id, isolated)
+            (
+                source_id,
+                crate::rag::sanitize_untrusted_rag_text(&isolated),
+            )
         })
         .collect()
 }

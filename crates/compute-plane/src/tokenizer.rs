@@ -27,6 +27,13 @@ pub enum ChatPromptFormat {
 pub trait SwarmTokenizer: Send + Sync {
     fn encode(&self, text: &str) -> Result<Vec<u32>>;
 
+    /// Encode untrusted text (user turns, retrieved RAG chunks, tool results)
+    /// without synthesizing chat-template or special control token IDs.
+    fn encode_untrusted(&self, text: &str) -> Result<Vec<u32>> {
+        let sanitized = sanitize_chat_control_tokens(text);
+        self.encode(&sanitized)
+    }
+
     /// Decode token ids back into text. Special tokens are dropped.
     fn decode(&self, tokens: &[u32]) -> Result<String>;
 
@@ -111,12 +118,82 @@ impl SwarmTokenizer for ByteFallbackTokenizer {
     }
 }
 
+/// Break literal chat-template control tokens (`<|im_start|>`, `<|im_end|>`,
+/// `<|endoftext|>`, `<|begin_of_text|>`, `<|start_header_id|>`, `<|end_header_id|>`,
+/// `<|eot_id|>`, `<｜User｜>`, `<｜Assistant｜>`, `[INST]`, `[/INST]`, `<<SYS>>`,
+/// `<</SYS>>`, `<s>`, `</s>`, `<bos>`, `<eos>`, `<start_of_turn>`, `<end_of_turn>`)
+/// by inserting U+200B after their opening delimiter so untrusted text cannot
+/// synthesize special role/turn tokens. Idempotent.
+pub fn sanitize_chat_control_tokens(text: &str) -> String {
+    const LITERAL_CONTROLS: &[&str] = &[
+        "[INST]",
+        "[/INST]",
+        "<<SYS>>",
+        "<</SYS>>",
+        "<start_of_turn>",
+        "<end_of_turn>",
+        "<bos>",
+        "<eos>",
+        "<s>",
+        "</s>",
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with("<|")
+            && rest[2..]
+                .find("|>")
+                .is_some_and(|end| end <= 128 && !rest[2..2 + end].contains(['\n', '\r']))
+        {
+            out.push_str("<\u{200B}|");
+            i += 2;
+            continue;
+        }
+        if rest.starts_with("<\u{FF5C}")
+            && rest[1 + '\u{FF5C}'.len_utf8()..]
+                .find("\u{FF5C}>")
+                .is_some_and(|end| {
+                    let body = &rest[1 + '\u{FF5C}'.len_utf8()..1 + '\u{FF5C}'.len_utf8() + end];
+                    end <= 128 && !body.contains(['\n', '\r'])
+                })
+        {
+            out.push_str("<\u{200B}\u{FF5C}");
+            i += 1 + '\u{FF5C}'.len_utf8();
+            continue;
+        }
+        let mut matched_literal = false;
+        for marker in LITERAL_CONTROLS {
+            if rest.starts_with(marker) {
+                let mut chars = marker.chars();
+                if let Some(first) = chars.next() {
+                    out.push(first);
+                    out.push('\u{200B}');
+                    out.push_str(chars.as_str());
+                    i += marker.len();
+                    matched_literal = true;
+                    break;
+                }
+            }
+        }
+        if matched_literal {
+            continue;
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 /// A HuggingFace `tokenizer.json`.
 pub struct HfJsonTokenizer {
     inner: tokenizers::Tokenizer,
     fingerprint: u64,
     chat_prompt_format: ChatPromptFormat,
     stop_token_ids: Vec<u32>,
+    special_tokens: Vec<String>,
 }
 
 impl HfJsonTokenizer {
@@ -177,12 +254,35 @@ impl HfJsonTokenizer {
         stop_token_ids.dedup();
         // `0` is reserved for token-agnostic nodes; never produce it.
         let fingerprint = fnv1a64(&bytes).max(1);
+        let mut special_tokens: Vec<String> = inner
+            .get_added_tokens_decoder()
+            .into_values()
+            .filter(|t| t.special && t.content.chars().count() >= 2)
+            .map(|t| t.content)
+            .collect();
+        special_tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        special_tokens.dedup();
         Self {
             inner,
             fingerprint,
             chat_prompt_format,
             stop_token_ids,
+            special_tokens,
         }
+    }
+
+    fn sanitize_untrusted_text(&self, text: &str) -> String {
+        let mut sanitized = sanitize_chat_control_tokens(text);
+        for tok in &self.special_tokens {
+            if sanitized.contains(tok) {
+                let mut chars = tok.chars();
+                if let Some(first) = chars.next() {
+                    let broken = format!("{first}\u{200B}{}", chars.as_str());
+                    sanitized = sanitized.replace(tok, &broken);
+                }
+            }
+        }
+        sanitized
     }
 }
 
@@ -222,6 +322,14 @@ impl SwarmTokenizer for HfJsonTokenizer {
             .encode(text, false)
             .map(|e| e.get_ids().to_vec())
             .map_err(|e| ComputeError::Tokenizer(format!("encode: {e}")))
+    }
+
+    fn encode_untrusted(&self, text: &str) -> Result<Vec<u32>> {
+        let sanitized = self.sanitize_untrusted_text(text);
+        self.inner
+            .encode(sanitized, false)
+            .map(|e| e.get_ids().to_vec())
+            .map_err(|e| ComputeError::Tokenizer(format!("encode_untrusted: {e}")))
     }
 
     fn decode(&self, tokens: &[u32]) -> Result<String> {

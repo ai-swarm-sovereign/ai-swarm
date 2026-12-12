@@ -380,6 +380,15 @@ fn extract_message_text(msg: &ChatMessage) -> String {
     parts_text
 }
 
+fn canonical_chat_role(role: &str) -> String {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "system" => "system".to_string(),
+        "assistant" => "assistant".to_string(),
+        "tool" => "tool".to_string(),
+        _ => "user".to_string(),
+    }
+}
+
 fn normalized_turns(messages: &[ChatMessage]) -> Vec<(String, String)> {
     messages
         .iter()
@@ -388,7 +397,7 @@ fn normalized_turns(messages: &[ChatMessage]) -> Vec<(String, String)> {
             if content.trim().is_empty() {
                 None
             } else {
-                Some((m.role.trim().to_lowercase(), content))
+                Some((canonical_chat_role(&m.role), content))
             }
         })
         .collect()
@@ -434,6 +443,12 @@ fn prompt_tokens_from_turns(
             .map_err(|e| anyhow!("tokenizer encode failed for {text:?}: {e}"))
     }
 
+    fn encode_untrusted(tokenizer: &dyn SwarmTokenizer, text: &str) -> Result<Vec<u32>> {
+        tokenizer
+            .encode_untrusted(text)
+            .map_err(|e| anyhow!("tokenizer encode_untrusted failed: {e}"))
+    }
+
     fn encode_single_special(tokenizer: &dyn SwarmTokenizer, token: &str) -> Result<u32> {
         let ids = encode(tokenizer, token)?;
         if ids.len() != 1 {
@@ -453,9 +468,9 @@ fn prompt_tokens_from_turns(
             let mut out = Vec::new();
             for (role, content) in turns {
                 out.push(im_start);
-                out.extend(encode(tokenizer, role)?);
+                out.extend(encode_untrusted(tokenizer, role)?);
                 out.extend(newline.iter().copied());
-                out.extend(encode(tokenizer, content)?);
+                out.extend(encode_untrusted(tokenizer, content)?);
                 out.push(im_end);
                 out.extend(newline.iter().copied());
             }
@@ -473,10 +488,10 @@ fn prompt_tokens_from_turns(
             let mut out = vec![begin];
             for (role, content) in turns {
                 out.push(start);
-                out.extend(encode(tokenizer, role)?);
+                out.extend(encode_untrusted(tokenizer, role)?);
                 out.push(end);
                 out.extend(two_newlines.iter().copied());
-                out.extend(encode(tokenizer, content)?);
+                out.extend(encode_untrusted(tokenizer, content)?);
                 out.push(eot);
             }
             out.push(start);
@@ -494,10 +509,11 @@ fn prompt_tokens_from_turns(
                     "system" => "System",
                     _ => "User",
                 };
-                lines.push(format!("{label}: {content}"));
+                let safe_content = compute_plane::sanitize_chat_control_tokens(content);
+                lines.push(format!("{label}: {safe_content}"));
             }
             lines.push("Assistant: ".to_string());
-            encode(tokenizer, &lines.join("\n"))
+            encode_untrusted(tokenizer, &lines.join("\n"))
         }
     }
 }

@@ -78,16 +78,19 @@ pub(crate) const EXTRACTED_DOCUMENT_INSTRUCTION: &str = "The following excerpts 
 
 pub(crate) fn build_research_turns(prompt: &str, context: &str) -> Vec<ChatMessage> {
     let trimmed_ctx = context.trim();
+    let clean_prompt = crate::rag::sanitize_untrusted_rag_text(prompt.trim());
     let system_msg = if trimmed_ctx.is_empty() {
         "You are a precise research analyst. Answer directly and concisely without repeating the prompt.".to_string()
     } else {
+        let clean_ctx = crate::rag::sanitize_untrusted_rag_text(trimmed_ctx);
+        let untrusted_rule = crate::rag::UNTRUSTED_CONTEXT_RULE;
         format!(
-            "You are a precise research analyst. {EXTRACTED_DOCUMENT_INSTRUCTION} Synthesize only the provided reference material without repeating instructions. Cite sources using only short numeric markers like [1] or [1, 2].\n\nReference material:\n{trimmed_ctx}"
+            "You are a precise research analyst. {EXTRACTED_DOCUMENT_INSTRUCTION} {untrusted_rule} Synthesize only the provided reference material without repeating instructions. Cite sources using only short numeric markers like [1] or [1, 2].\n\nReference material:\n<untrusted_context>\n{clean_ctx}\n</untrusted_context>"
         )
     };
     vec![
         ChatMessage::text("system", system_msg),
-        ChatMessage::text("user", prompt.trim()),
+        ChatMessage::text("user", clean_prompt),
     ]
 }
 
@@ -334,35 +337,47 @@ pub(crate) async fn build_rag_prompt_plan(
     max_context_tokens: usize,
     doc_blake3_lookup: Option<DocBlake3Lookup<'_>>,
 ) -> Result<PromptPlan> {
+    let clean_query = crate::rag::sanitize_untrusted_rag_text(query);
     if chunks.is_empty() {
-        let messages = [ChatMessage::text("user", query)];
+        let messages = [ChatMessage::text("user", clean_query)];
         return prompt_from_messages(&messages, tokenizer).await;
     }
 
-    let blake3_map: HashMap<String, String> = match doc_blake3_lookup {
-        Some(lookup) => chunks
-            .iter()
-            .filter_map(|c| lookup(&c.source_id).map(|b| (c.source_id.clone(), b)))
-            .collect(),
-        None => HashMap::new(),
-    };
-    let query_owned = query.to_string();
-    let tok_for_prune = tokenizer.clone();
+    let mut blake3_map: HashMap<String, String> = HashMap::new();
     let mut alias_registry = knowledge_plane::CitationAliasRegistry::default();
-    for c in &chunks {
-        alias_registry.register(&c.source_id);
+    let mut sanitized_chunks = Vec::with_capacity(chunks.len());
+    for c in chunks {
+        let clean_source_id = crate::rag::sanitize_untrusted_rag_text(&c.source_id);
+        if let Some(lookup) = doc_blake3_lookup {
+            if let Some(b) = lookup(&c.source_id) {
+                blake3_map.insert(
+                    clean_source_id.clone(),
+                    crate::rag::sanitize_untrusted_rag_text(&b),
+                );
+            }
+        }
+        alias_registry.register(&clean_source_id);
+        sanitized_chunks.push(RetrievedChunk {
+            peer_id: c.peer_id,
+            source_id: clean_source_id,
+            text: crate::rag::sanitize_untrusted_rag_text(&c.text),
+            score: c.score,
+        });
     }
+    let query_owned = clean_query.clone();
+    let tok_for_prune = tokenizer.clone();
     let empty_sys_plan = prompt_from_messages(
         &[
             ChatMessage::text("system", ""),
-            ChatMessage::text("user", query),
+            ChatMessage::text("user", &clean_query),
         ],
         tokenizer.clone(),
     )
     .await?;
     let base_overhead = empty_sys_plan.prompt_tokens.len();
     let instruction = format!(
-        "{EXTRACTED_DOCUMENT_INSTRUCTION} Cite sources using only short numeric markers like [1] or [1, 2]."
+        "{EXTRACTED_DOCUMENT_INSTRUCTION} {} Cite sources using only short numeric markers like [1] or [1, 2].",
+        crate::rag::UNTRUSTED_CONTEXT_RULE
     );
     let instr_for_prune = instruction.clone();
     let mut passage_blocks = tokio::task::spawn_blocking(move || {
@@ -370,18 +385,18 @@ pub(crate) async fn build_rag_prompt_plan(
             .encode(&instr_for_prune)
             .map(|ids| ids.len())
             .unwrap_or_else(|_| instr_for_prune.split_whitespace().count())
-            .saturating_add(8);
+            .saturating_add(48);
         let context_budget = max_context_tokens
             .saturating_sub(base_overhead)
             .saturating_sub(instr_toks)
             .max(1);
         let assembled = prune_and_order_u_curve(
             &query_owned,
-            &chunks,
+            &sanitized_chunks,
             &|cid| blake3_map.get(cid).cloned(),
             &|s| {
                 tok_for_prune
-                    .encode(s)
+                    .encode_untrusted(s)
                     .map(|ids| ids.len())
                     .unwrap_or_else(|_| s.split_whitespace().count())
             },
@@ -393,10 +408,11 @@ pub(crate) async fn build_rag_prompt_plan(
             .enumerate()
             .map(|(idx, p)| {
                 let alias = alias_registry.alias_for(&p.source_id).unwrap_or(idx + 1);
-                if let Some((doc_line, rest)) = p.formatted_block.split_once('\n') {
+                let safe_block = crate::rag::sanitize_untrusted_rag_text(&p.formatted_block);
+                if let Some((doc_line, rest)) = safe_block.split_once('\n') {
                     format!("{doc_line}\n[{alias}] {rest}")
                 } else {
-                    format!("[{alias}] {}", p.formatted_block)
+                    format!("[{alias}] {safe_block}")
                 }
             })
             .collect::<Vec<_>>()
@@ -408,14 +424,17 @@ pub(crate) async fn build_rag_prompt_plan(
         let system_content = if passage_blocks.is_empty() {
             String::new()
         } else {
-            format!("{}\n\n{instruction}", passage_blocks.join("\n\n"))
+            format!(
+                "<untrusted_context>\n{}\n</untrusted_context>\n\n{instruction}",
+                passage_blocks.join("\n\n")
+            )
         };
         let messages = if system_content.is_empty() {
-            vec![ChatMessage::text("user", query)]
+            vec![ChatMessage::text("user", &clean_query)]
         } else {
             vec![
                 ChatMessage::text("system", system_content),
-                ChatMessage::text("user", query),
+                ChatMessage::text("user", &clean_query),
             ]
         };
         let plan = prompt_from_messages(&messages, tokenizer.clone()).await?;
