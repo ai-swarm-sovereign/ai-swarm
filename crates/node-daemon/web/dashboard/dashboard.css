@@ -155,9 +155,9 @@ body.modal-open {
 
 .modal-card.wizard-card,
 .wizard-card {
-  width: min(920px, calc(100vw - 32px));
-  max-width: calc(100vw - 32px);
-  max-height: calc(100dvh - 32px);
+  width: min(920px, calc(100vw - 2rem));
+  max-width: min(920px, calc(100vw - 2rem));
+  max-height: min(88vh, 860px);
   box-sizing: border-box;
   overflow: hidden;
   display: flex;
@@ -165,8 +165,8 @@ body.modal-open {
   background: var(--panel);
   border: 1px solid var(--stroke);
   border-radius: 14px;
-  padding: 16px;
-  gap: 12px;
+  padding: 0;
+  gap: 0;
 }
 
 .wizard-header {
@@ -177,7 +177,8 @@ body.modal-open {
   flex-wrap: wrap;
   gap: 12px;
   border-bottom: 1px solid var(--stroke);
-  padding-bottom: 10px;
+  padding: 1.25rem 1.5rem;
+  box-sizing: border-box;
 }
 
 .wizard-header-actions {
@@ -192,11 +193,34 @@ body.modal-open {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-gutter: stable;
   overscroll-behavior: contain;
-  padding-bottom: 24px;
+  padding: 0.75rem 1.5rem 1.5rem;
+  box-sizing: border-box;
   display: grid;
   gap: 12px;
   align-content: start;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+
+.wizard-body::-webkit-scrollbar {
+  width: 10px;
+}
+
+.wizard-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.wizard-body::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.wizard-body::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.5);
 }
 
 .wizard-body > *,
@@ -206,6 +230,7 @@ body.modal-open {
 .wizard-subpanel > *,
 .wizard-cmd-card,
 .wizard-card .table-wrap {
+  width: 100%;
   min-width: 0;
   max-width: 100%;
   box-sizing: border-box;
