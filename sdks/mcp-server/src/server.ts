@@ -168,7 +168,7 @@ export function createSwarmMcpServer(options: SwarmMcpServerOptions = {}): McpSe
           .map(
             (sa: {
               iteration: number;
-              id: string;
+              id: number;
               servedBy: string;
               tokensUsed: number;
               latencyMs: number;
