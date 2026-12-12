@@ -1,9 +1,9 @@
 //! Idempotent DISCO speculative settlement and per-session `(DraftId, Message)` reply deduplication.
 
-use crate::handler::{protocol_error, NodeHandler, KV_CAPACITY_TOKENS, MAX_VERIFY_TOKENS};
+use crate::handler::{protocol_error, NodeHandler, MAX_VERIFY_TOKENS};
 use protocol::{
-    DiscoCommitRequest, DiscoDraftRequest, DiscoVerifyResponse, DraftId, Message, RpcErrorCode,
-    SessionId, TensorPayload,
+    DiscoCommitRequest, DiscoDraftRequest, DiscoVerifyResponse, DraftId, Message, ProtocolError,
+    RpcErrorCode, SessionId, TensorPayload,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -133,12 +133,34 @@ pub(crate) async fn handle_disco_draft(handler: &NodeHandler, req: DiscoDraftReq
     batch_tokens.push(req.anchor_token);
     batch_tokens.extend_from_slice(&req.candidate_tokens);
     let seq_len = batch_tokens.len() as u32;
+    let max_ctx = handler.max_context_len();
+    if req
+        .sequence_offset
+        .0
+        .checked_add(seq_len)
+        .is_none_or(|end| end > max_ctx)
+    {
+        return protocol_error(ProtocolError::InvalidActivation(format!(
+            "DISCO request sequence_offset {} + seq_len {seq_len} exceeds max_context_len {max_ctx}",
+            req.sequence_offset.0
+        )));
+    }
     let input =
         TensorPayload::from_token_ids(&batch_tokens).with_sequence_offset(req.sequence_offset.0);
 
     let mut state = handler.state().lock().await;
-    if let Err(e) = state.kv.get_or_create(req.session_id, KV_CAPACITY_TOKENS) {
-        return Message::error(RpcErrorCode::Internal, e.to_string());
+    let evicted = match state
+        .kv
+        .get_or_create_with_evictions(req.session_id, max_ctx)
+    {
+        Ok((_, evicted)) => evicted,
+        Err(e) => return Message::error(RpcErrorCode::Internal, e.to_string()),
+    };
+    if !evicted.is_empty() {
+        let mut engine = state.engine.lock().await;
+        for victim in evicted {
+            let _ = engine.evict_kv_cache(victim, 0).await;
+        }
     }
     let cached = state.kv.current_offset(req.session_id).unwrap_or(0);
     if cached != req.sequence_offset.0 {

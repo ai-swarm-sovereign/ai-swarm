@@ -17,7 +17,7 @@ async fn test_mock_backend_forward_activations() {
     let payload = TensorPayload::new(
         vec![1, 512, 4096],
         DataType::Fp32,
-        vec![0u8; 2_097_152], // 512 * 4096 * 4 bytes
+        vec![0u8; 512 * 4096 * 4],
     );
 
     let result = backend

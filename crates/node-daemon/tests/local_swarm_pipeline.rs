@@ -136,7 +136,7 @@ async fn test_4_node_speculative_pipeline() {
     let mut activations = TensorPayload::new(
         vec![1, 512, 4096],
         DataType::Fp32,
-        vec![0u8; 2_097_152], // 512 * 4096 * 4 bytes
+        vec![0u8; 512 * 4096 * 4],
     );
 
     for (i, engine) in engines.iter_mut().enumerate() {

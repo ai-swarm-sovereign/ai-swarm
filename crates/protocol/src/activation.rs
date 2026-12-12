@@ -11,6 +11,29 @@ pub const ACTIVATION_MAGIC: [u8; 4] = *b"ASWT";
 pub const ACTIVATION_WIRE_VERSION: u8 = 1;
 /// Exact encoded byte length of [`ActivationHeader`].
 pub const ACTIVATION_HEADER_BYTES: usize = 40;
+/// Maximum tensor rank (`shape.len()`) accepted for wire activations.
+pub const MAX_ACTIVATION_RANK: usize = 4;
+/// Default hard cap on sequence positions (`sequence_offset + seq_len`) accepted over the wire.
+pub const MAX_WIRE_SEQ_LEN: u32 = 32_768;
+
+/// Compute checked element count for a tensor `shape` with rank `<= MAX_ACTIVATION_RANK`.
+pub fn checked_tensor_elements(shape: &[u32]) -> Result<usize> {
+    if shape.len() > MAX_ACTIVATION_RANK {
+        return Err(ProtocolError::InvalidActivation(format!(
+            "activation ndim {} exceeds maximum {MAX_ACTIVATION_RANK}",
+            shape.len()
+        )));
+    }
+    if shape.is_empty() {
+        return Ok(0);
+    }
+    shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))
+        .ok_or_else(|| {
+            ProtocolError::InvalidActivation("activation shape element count overflow".into())
+        })
+}
 
 /// Wire tensor dtype tag encoded at byte offset `5` of [`ActivationHeader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,9 +118,9 @@ impl WireTensorDType {
 
 /// Compute the expected raw byte length for `dtype` and `shape` before allocation.
 pub fn expected_payload_len(dtype: WireTensorDType, shape: &[u32]) -> Result<usize> {
-    if shape.len() > 4 {
+    if shape.len() > MAX_ACTIVATION_RANK {
         return Err(ProtocolError::Frame(format!(
-            "activation ndim {} exceeds maximum 4",
+            "activation ndim {} exceeds maximum {MAX_ACTIVATION_RANK}",
             shape.len()
         )));
     }
@@ -358,7 +381,11 @@ pub fn decode_f32_bytes(data: &[u8], expected_elems: usize) -> Result<Vec<f32>> 
 
 /// Encode finite `f32` values into little-endian IEEE-754 `f16` bytes (clamping `|v| > 65504.0`).
 pub fn encode_f16_bytes(values: &[f32]) -> Result<Bytes> {
-    let mut out = BytesMut::with_capacity(values.len() * 2);
+    let cap = values
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| ProtocolError::TensorParse("f16 byte length overflow".into()))?;
+    let mut out = BytesMut::with_capacity(cap);
     for &v in values {
         if !v.is_finite() {
             return Err(ProtocolError::TensorParse(
@@ -392,7 +419,11 @@ pub fn decode_f16_bytes(data: &[u8], expected_elems: usize) -> Result<Vec<f32>> 
 
 /// Encode finite `f32` values into little-endian `bf16` bytes.
 pub fn encode_bf16_bytes(values: &[f32]) -> Result<Bytes> {
-    let mut out = BytesMut::with_capacity(values.len() * 2);
+    let cap = values
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| ProtocolError::TensorParse("bf16 byte length overflow".into()))?;
+    let mut out = BytesMut::with_capacity(cap);
     for &v in values {
         if !v.is_finite() {
             return Err(ProtocolError::TensorParse(
@@ -441,8 +472,13 @@ pub fn encode_int8_per_token_bytes(
     if rows == 0 || hidden_dim == 0 {
         return Ok(Bytes::new());
     }
-    let scale_bytes = rows * 4;
-    let mut buf = vec![0u8; scale_bytes + total];
+    let scale_bytes = rows
+        .checked_mul(4)
+        .ok_or_else(|| ProtocolError::TensorParse("Int8PerToken scale byte overflow".into()))?;
+    let buf_len = scale_bytes
+        .checked_add(total)
+        .ok_or_else(|| ProtocolError::TensorParse("Int8PerToken byte overflow".into()))?;
+    let mut buf = vec![0u8; buf_len];
     for r in 0..rows {
         let row = &values[r * hidden_dim..(r + 1) * hidden_dim];
         let mut max_abs = 0.0_f32;

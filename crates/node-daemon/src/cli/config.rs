@@ -151,6 +151,8 @@ pub struct Config {
     pub http_tls_key: Option<PathBuf>,
     /// Explicitly allow `/v1/swarm/credentials/reveal` and `/v1/swarm/token/rotate` over cleartext non-loopback HTTP.
     pub allow_remote_credential_reveal: bool,
+    /// Require Bearer auth + rate limiting on `GET /.well-known/agent.json`.
+    pub require_auth_agent_card: bool,
     /// Auto-open the web dashboard in the default browser once `/healthz` is ready.
     pub open_dashboard: bool,
     /// Probe GPUs and localhost runtimes at startup. Always true from the
@@ -343,6 +345,7 @@ impl Default for Config {
             http_tls_cert: None,
             http_tls_key: None,
             allow_remote_credential_reveal: false,
+            require_auth_agent_card: false,
             open_dashboard: false,
             probe_environment: true,
         }
@@ -696,6 +699,8 @@ impl From<CliArgs> for Config {
                     .map(PathBuf::from)
             }),
             allow_remote_credential_reveal: a.allow_remote_credential_reveal,
+            require_auth_agent_card: a.require_auth_agent_card
+                || env_flag_is_true("HARMONY_REQUIRE_AUTH_AGENT_CARD"),
             open_dashboard: a.open,
             probe_environment: true,
         }

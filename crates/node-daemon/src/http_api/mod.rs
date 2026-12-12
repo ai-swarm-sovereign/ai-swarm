@@ -119,7 +119,11 @@ pub struct HttpApiState {
     http_listen_addr: String,
     pub(super) http_tls_enabled: bool,
     pub(super) allow_remote_credential_reveal: bool,
+    pub(super) require_auth_agent_card: bool,
 }
+
+pub(super) const DEFAULT_HTTP_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const RAG_UPLOAD_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
 const THROUGHPUT_WINDOW: Duration = Duration::from_secs(5);
 const THROUGHPUT_DEDUP_INTERVAL: Duration = Duration::from_millis(200);
@@ -294,6 +298,7 @@ impl HttpApiState {
             http_listen_addr: "127.0.0.1:8787".to_string(),
             http_tls_enabled: false,
             allow_remote_credential_reveal: false,
+            require_auth_agent_card: false,
         }
     }
 
@@ -341,6 +346,12 @@ impl HttpApiState {
     ) -> Self {
         self.http_tls_enabled = http_tls_enabled;
         self.allow_remote_credential_reveal = allow_remote_credential_reveal;
+        self
+    }
+
+    /// Require Bearer auth + rate limiting on `GET /.well-known/agent.json`.
+    pub fn with_require_auth_agent_card(mut self, require: bool) -> Self {
+        self.require_auth_agent_card = require;
         self
     }
 
@@ -632,7 +643,16 @@ impl HttpApiState {
 }
 
 fn build_http_router(state: HttpApiState) -> Router {
-    Router::new()
+    let rag_upload_routes = Router::new()
+        .route(
+            "/v1/rag/documents",
+            post(rag_documents::post_rag_document).get(rag_documents::get_rag_documents),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            RAG_UPLOAD_BODY_LIMIT_BYTES,
+        ));
+
+    let standard_routes = Router::new()
         .route("/", get(root))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -662,10 +682,6 @@ fn build_http_router(state: HttpApiState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/rag/query", post(rag_query))
         .route(
-            "/v1/rag/documents",
-            post(rag_documents::post_rag_document).get(rag_documents::get_rag_documents),
-        )
-        .route(
             "/v1/rag/documents/{id}",
             axum::routing::delete(rag_documents::delete_rag_document),
         )
@@ -673,7 +689,12 @@ fn build_http_router(state: HttpApiState) -> Router {
         .route("/.well-known/agent.json", get(a2a::get_agent_card))
         .route("/v1/a2a/tasks", post(a2a::create_a2a_task))
         .route("/v1/a2a/tasks/{id}", get(a2a::get_a2a_task))
-        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            DEFAULT_HTTP_BODY_LIMIT_BYTES,
+        ));
+
+    standard_routes
+        .merge(rag_upload_routes)
         .with_state(state.clone())
         .layer(axum::middleware::from_fn_with_state(
             state,

@@ -23,7 +23,9 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio_stream as stream;
 
-const MAX_A2A_TASKS: usize = 256;
+pub(super) const MAX_A2A_TASKS: usize = 1_024;
+const MAX_A2A_EVENTS_PER_TASK: usize = 512;
+const MAX_A2A_ARTIFACT_TEXT_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -58,7 +60,7 @@ pub struct A2aTaskSnapshot {
     pub artifacts: Vec<A2aArtifact>,
 }
 
-struct A2aTaskEntry {
+pub(super) struct A2aTaskEntry {
     snapshot: StdMutex<A2aTaskSnapshot>,
     events: StdMutex<Vec<String>>,
     closed: AtomicBool,
@@ -100,11 +102,22 @@ impl A2aTaskEntry {
                 .events
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if log.len() >= MAX_A2A_EVENTS_PER_TASK {
+                if log.len() > 1 {
+                    log.remove(1);
+                } else {
+                    log.remove(0);
+                }
+            }
             let idx = log.len();
             log.push(payload.clone());
             idx
         };
         let _ = self.tx.send((idx, payload));
+    }
+
+    fn is_finished(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     fn transition(&self, state: A2aTaskState, message: Option<String>) {
@@ -134,7 +147,21 @@ impl A2aTaskEntry {
         }
     }
 
-    fn append_artifact(&self, name: &str, parts: Vec<Value>, metadata: Value) {
+    pub(super) fn append_artifact(&self, name: &str, mut parts: Vec<Value>, metadata: Value) {
+        for part in &mut parts {
+            if let Some(obj) = part.as_object_mut() {
+                if let Some(text) = obj.get("text").and_then(Value::as_str) {
+                    if text.len() > MAX_A2A_ARTIFACT_TEXT_BYTES {
+                        let mut cut = MAX_A2A_ARTIFACT_TEXT_BYTES;
+                        while cut > 0 && !text.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        let truncated = format!("{}...[truncated]", &text[..cut]);
+                        obj.insert("text".to_string(), Value::String(truncated));
+                    }
+                }
+            }
+        }
         let (id, artifact) = {
             let mut snap = self
                 .snapshot
@@ -159,7 +186,7 @@ impl A2aTaskEntry {
         self.push_event(ev);
     }
 
-    fn snapshot(&self) -> A2aTaskSnapshot {
+    pub(super) fn snapshot(&self) -> A2aTaskSnapshot {
         self.snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -187,12 +214,21 @@ impl A2aTaskStore {
         Self::default()
     }
 
-    async fn create(&self, id: String) -> Arc<A2aTaskEntry> {
+    pub(super) async fn create(&self, id: String) -> Arc<A2aTaskEntry> {
         let entry = A2aTaskEntry::new(id.clone());
         let mut order = self.order.lock().await;
         let mut tasks = self.tasks.lock().await;
         while tasks.len() >= MAX_A2A_TASKS {
-            let Some(oldest) = order.pop_front() else {
+            let victim = if let Some(completed_pos) = order.iter().position(|existing_id| {
+                tasks
+                    .get(existing_id)
+                    .is_some_and(|existing| existing.is_finished())
+            }) {
+                order.remove(completed_pos)
+            } else {
+                order.pop_front()
+            };
+            let Some(oldest) = victim else {
                 break;
             };
             tasks.remove(&oldest);
@@ -202,8 +238,20 @@ impl A2aTaskStore {
         entry
     }
 
-    async fn get(&self, id: &str) -> Option<Arc<A2aTaskEntry>> {
+    pub(super) async fn get(&self, id: &str) -> Option<Arc<A2aTaskEntry>> {
         self.tasks.lock().await.get(id).cloned()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn len(&self) -> usize {
+        self.tasks.lock().await.len()
+    }
+
+    #[cfg(test)]
+    pub(super) async fn mark_completed_for_test(&self, id: &str) {
+        if let Some(entry) = self.tasks.lock().await.get(id) {
+            entry.transition(A2aTaskState::Completed, Some("done".to_string()));
+        }
     }
 }
 
@@ -348,8 +396,15 @@ fn sse_stream_for_entry(entry: Arc<A2aTaskEntry>) -> Response {
 
 pub(super) async fn get_agent_card(
     State(state): State<HttpApiState>,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
+    if state.air_gapped || state.require_auth_agent_card {
+        let peer_addr = connect_info.map(|Extension(c)| c.0);
+        if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
+            return *resp;
+        }
+    }
     let host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())

@@ -6,7 +6,8 @@ use super::config::CandleConfig;
 use super::model::Slice;
 use super::weights::WeightSource;
 use super::{
-    engine_err, select_device, CResult, CandleDevicePreference, MAX_LOGIT_ROWS, MAX_SESSIONS,
+    engine_err, invalid_activation, select_device, CResult, CandleDevicePreference, MAX_LOGIT_ROWS,
+    MAX_SESSIONS,
 };
 use crate::cache::PrefixKvCache;
 use crate::early_exit::{EarlyExitGate, SoftmaxMarginEarlyExitGate};
@@ -126,6 +127,8 @@ pub(super) struct Inner {
     pub(super) early_exit_enabled: bool,
     exit_head_probed: bool,
     pub(super) wire_dtype: WireDType,
+    pub(super) max_context_len: usize,
+    pub(super) max_kv_cache_bytes: u64,
 }
 impl Inner {
     pub(super) fn new(
@@ -134,6 +137,10 @@ impl Inner {
         device_preference: CandleDevicePreference,
     ) -> Self {
         let device = Device::Cpu;
+        let max_context_len = cfg
+            .max_positions
+            .min(protocol::MAX_WIRE_SEQ_LEN as usize)
+            .max(1);
         Self {
             cfg,
             device,
@@ -153,7 +160,85 @@ impl Inner {
             early_exit_enabled: false,
             exit_head_probed: false,
             wire_dtype: WireDType::F32,
+            max_context_len,
+            max_kv_cache_bytes: crate::cache::DEFAULT_MAX_KV_CACHE_BYTES,
         }
+    }
+
+    fn session_layers_bytes(
+        layers: &[Option<SessionLayerKv>],
+        seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) -> u64 {
+        let dense_per_layer = (seq_len
+            .saturating_mul(n_kv_heads)
+            .saturating_mul(head_dim)
+            .saturating_mul(2)
+            .saturating_mul(4)) as u64;
+        let mut total = 0u64;
+        for layer in layers.iter().flatten() {
+            match layer {
+                SessionLayerKv::Dense(_, _) => {
+                    total = total.saturating_add(dense_per_layer);
+                }
+                SessionLayerKv::TurboQuant(kv) => {
+                    total = total.saturating_add((kv.0.wire_bytes() + kv.1.wire_bytes()) as u64);
+                }
+            }
+        }
+        total
+    }
+
+    pub(super) fn resident_kv_bytes(&self) -> u64 {
+        self.sessions
+            .values()
+            .map(|c| {
+                Self::session_layers_bytes(&c.layers, c.len, self.cfg.n_kv_heads, self.cfg.head_dim)
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    fn evict_lru_sessions_for_budget(
+        &mut self,
+        protected: u64,
+        incoming_bytes: u64,
+    ) -> CResult<()> {
+        let n_kv_heads = self.cfg.n_kv_heads;
+        let head_dim = self.cfg.head_dim;
+        let mut other_bytes: u64 = self
+            .sessions
+            .iter()
+            .filter(|(&id, _)| id != protected)
+            .map(|(_, c)| Self::session_layers_bytes(&c.layers, c.len, n_kv_heads, head_dim))
+            .fold(0u64, u64::saturating_add);
+
+        while (!self.sessions.contains_key(&protected) && self.sessions.len() >= MAX_SESSIONS)
+            || other_bytes.saturating_add(incoming_bytes) > self.max_kv_cache_bytes
+        {
+            let Some(victim) = self
+                .sessions
+                .iter()
+                .filter(|(&id, _)| id != protected)
+                .min_by_key(|(&id, c)| (c.last_touched, id))
+                .map(|(&id, _)| id)
+            else {
+                break;
+            };
+            if let Some(removed) = self.sessions.remove(&victim) {
+                let b =
+                    Self::session_layers_bytes(&removed.layers, removed.len, n_kv_heads, head_dim);
+                other_bytes = other_bytes.saturating_sub(b);
+            }
+        }
+
+        if other_bytes.saturating_add(incoming_bytes) > self.max_kv_cache_bytes {
+            return Err(invalid_activation(format!(
+                "session KV cache ({incoming_bytes} bytes) exceeds max_kv_cache_bytes ({})",
+                self.max_kv_cache_bytes
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn register_lora_adapter(
@@ -320,14 +405,15 @@ impl Inner {
         let slice_start = self.range.map_or(0, |r| r.start);
         let use_tq = self.use_turboquant_kv();
         let tq_codec = self.tq_codec;
-        let slice = self
+        let num_layers = self
             .slice
             .as_ref()
-            .ok_or_else(|| engine_err("no layer slice loaded"))?;
-        let cfg = &self.cfg;
+            .ok_or_else(|| engine_err("no layer slice loaded"))?
+            .layers
+            .len();
         let mut offset = payload.sequence_offset as usize;
         if payload.shape.first() != Some(&1) || payload.shape.len() < 2 {
-            return Err(engine_err(format!(
+            return Err(invalid_activation(format!(
                 "unsupported payload shape {:?}: batch must be 1",
                 payload.shape
             )));
@@ -336,11 +422,13 @@ impl Inner {
         if t == 0 {
             return Err(engine_err("empty sequence"));
         }
-        if offset + t > cfg.max_positions {
-            return Err(engine_err(format!(
-                "positions {offset}..{} exceed the context window of {}",
-                offset + t,
-                cfg.max_positions
+        let max_ctx = self.cfg.max_positions.min(self.max_context_len);
+        let end_pos = offset.checked_add(t).ok_or_else(|| {
+            invalid_activation(format!("sequence_offset {offset} + seq_len {t} overflows"))
+        })?;
+        if end_pos > max_ctx {
+            return Err(invalid_activation(format!(
+                "positions {offset}..{end_pos} exceed the context window of {max_ctx}"
             )));
         }
         let cached = self.sessions.get(&session).map_or(0, |c| c.len);
@@ -352,14 +440,19 @@ impl Inner {
                 "session cache holds {cached} tokens but the request starts at {offset}"
             )));
         }
-        if cached == 0
-            && self.sessions.len() >= MAX_SESSIONS
-            && !self.sessions.contains_key(&session)
-        {
-            return Err(engine_err(format!(
-                "more than {MAX_SESSIONS} live sessions"
-            )));
-        }
+        let est_bytes_per_elem = if use_tq { 1usize } else { 4usize };
+        let est_session_bytes = (end_pos
+            .saturating_mul(self.cfg.n_kv_heads)
+            .saturating_mul(self.cfg.head_dim)
+            .saturating_mul(2)
+            .saturating_mul(est_bytes_per_elem)
+            .saturating_mul(num_layers)) as u64;
+        self.evict_lru_sessions_for_budget(session, est_session_bytes)?;
+        let cfg = &self.cfg;
+        let slice = self
+            .slice
+            .as_ref()
+            .ok_or_else(|| engine_err("no layer slice loaded"))?;
 
         let can_use_local_prefix_cache = offset == 0
             && slice.embed.is_some()
@@ -588,10 +681,18 @@ impl Inner {
         }
 
         // Commit only now, so a failed pass leaves the cache untouched.
+        let committed_len = offset + t;
+        let exact_bytes = Self::session_layers_bytes(
+            &new_layers,
+            committed_len,
+            self.cfg.n_kv_heads,
+            self.cfg.head_dim,
+        );
+        self.evict_lru_sessions_for_budget(session, exact_bytes)?;
         self.sessions.insert(
             session,
             SessionCache {
-                len: offset + t,
+                len: committed_len,
                 layers: new_layers,
                 last_touched: Instant::now(),
             },
@@ -742,10 +843,10 @@ impl Inner {
             )));
         }
         let seq_len = snapshot.seq_len as usize;
-        if seq_len > self.cfg.max_positions {
-            return Err(engine_err(format!(
-                "snapshot seq_len {seq_len} exceeds context window {}",
-                self.cfg.max_positions
+        let max_ctx = self.cfg.max_positions.min(self.max_context_len);
+        if seq_len > max_ctx {
+            return Err(invalid_activation(format!(
+                "snapshot seq_len {seq_len} exceeds context window {max_ctx}"
             )));
         }
         let expected_rows = seq_len
@@ -795,6 +896,9 @@ impl Inner {
                 layers.push(Some(SessionLayerKv::Dense(kt, vt)));
             }
         }
+        let exact_bytes =
+            Self::session_layers_bytes(&layers, seq_len, self.cfg.n_kv_heads, self.cfg.head_dim);
+        self.evict_lru_sessions_for_budget(session, exact_bytes)?;
         self.sessions.insert(
             session,
             SessionCache {

@@ -2121,3 +2121,35 @@ async fn http_api_state_secret_wrappers_zeroize_and_rotate_cleanly() {
 
     state.net.shutdown().await;
 }
+
+#[tokio::test]
+async fn a2a_task_store_evicts_past_1024_preferring_completed_tasks_and_caps_artifacts() {
+    use super::a2a::{A2aTaskStore, MAX_A2A_TASKS};
+
+    assert_eq!(MAX_A2A_TASKS, 1_024);
+    let store = A2aTaskStore::new();
+
+    for i in 0..MAX_A2A_TASKS {
+        let entry = store.create(format!("task-{i}")).await;
+        if i == 5 {
+            // Mark an interior task as completed; it should be evicted before active task-0!
+            entry.append_artifact(
+                "oversized",
+                vec![serde_json::json!({ "type": "text", "text": "a".repeat(300 * 1024) })],
+                serde_json::json!({}),
+            );
+            let snap = entry.snapshot();
+            let text = snap.artifacts[0].parts[0]["text"].as_str().unwrap();
+            assert!(text.ends_with("...[truncated]"));
+            assert!(text.len() < 270 * 1024);
+            store.mark_completed_for_test("task-5").await;
+        }
+    }
+    assert_eq!(store.len().await, MAX_A2A_TASKS);
+
+    // Creating task-1024 must evict completed task-5 rather than active task-0.
+    store.create(format!("task-{MAX_A2A_TASKS}")).await;
+    assert_eq!(store.len().await, MAX_A2A_TASKS);
+    assert!(store.get("task-5").await.is_none());
+    assert!(store.get("task-0").await.is_some());
+}

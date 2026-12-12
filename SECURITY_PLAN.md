@@ -3,6 +3,7 @@
 > **Audit Scope:** `harmony/` (`crates/protocol`, `crates/control-plane`, `crates/knowledge-plane`, `crates/compute-plane`, `crates/latency-engine`, `crates/node-daemon`, `crates/harmony-node`, `crates/node-daemon/web`, `sdks/typescript`, `sdks/python`, `sdks/mcp-server`, `Dockerfile`, `docker-compose.yml`, `deploy/*`, `.github/workflows/*`) and `../website_swarm/` (download integrity, CSP, headers, supply chain).
 > **Target Consumer:** **Hydrogen (Act Mode)** Cline remediation session.
 > **Workspace Guardrails for Hydrogen:**
+
 > 1. **Crate boundaries:** `protocol` has zero internal crate deps; `control-plane`, `knowledge-plane`, `compute-plane`, and `latency-engine` depend **only** on `protocol`; `harmony-node` (`Apache-2.0`) depends **only** on `protocol`, `control-plane`, and `knowledge-plane`; only `node-daemon` wires all 5 planes.
 > 2. **No inline test blocks:** Zero inline `#[cfg(test)] mod tests { ... }` inside production `src/*.rs` files — place all new Rust unit tests in existing or dedicated `*_tests.rs` / `<module>/tests.rs` files, and HTTP/SDK contract tests in `crates/node-daemon/tests/gateway_sdk_contracts.rs`.
 > 3. **Module size & error hygiene:** Keep every `.rs` module well under ~800 lines, include `//!` module docs, and never introduce `.unwrap()` or `.expect()` in production paths.
@@ -11,8 +12,10 @@
 
 ## 1. Executive Security Posture Summary
 
-### Architectural Strengths Observed
+### Architectural Strengths 
+
 The `harmony` codebase demonstrates strong engineering discipline in several core areas:
+
 - **Zero production `.unwrap()` / `.expect()`** across all 7 Rust workspace crates.
 - **Constant-time cryptographic comparisons (`subtle::ConstantTimeEq`)** are already used for HTTP Bearer tokens (`crates/node-daemon/src/http_api/auth.rs:23-29`) and BLAKE3 cluster admission tags (`crates/control-plane/src/network/admission.rs:97-99`).
 - **Self-authenticating QUIC mTLS peer identities** (`crates/control-plane/src/transport/tls.rs`) cryptographically bind `PeerId = hex(SHA-256(SPKI))` to live Ed25519 TLS 1.3 possession proofs, preventing passive PeerId spoofing over QUIC.
@@ -34,6 +37,7 @@ The `harmony` codebase demonstrates strong engineering discipline in several cor
 ## 2. Risk Scale & Finding Matrix
 
 ### 5-Tier Severity Rubric
+
 - **CRITICAL `[9.0–10.0]`:** Remotely triggerable node crash/RCE, unauthenticated cluster takeover, or credential/corpus compromise across default configurations.
 - **HIGH `[7.0–8.9]`:** Authentication/DNS-rebinding bypass on local/LAN interfaces, air-gap egress leak, broken production container/K8s security gate, or unverified binary execution path.
 - **MEDIUM `[4.0–6.9]`:** Resource exhaustion (OOM/CPU/FD DoS), missing secret zeroization/ACLs, LAN routing poisoning, RAG isolation/prompt-injection boundary gaps, or supply-chain pinning weaknesses.
@@ -93,6 +97,7 @@ The `harmony` codebase demonstrates strong engineering discipline in several cor
   - `crates/protocol/src/turboquant/codec.rs:28-38, 129-143`:
     `TurboQuantBatch` derives `Serialize, Deserialize` with public fields (`polar_bits`, `dim`, `qjl_dim`, `count`, `polar_data`, `qjl_data`, `norms_f16`, `qjl_scales_u8`). `TurboQuantCodec::expand_polar_signs` executes `unreachable!("unsupported polar_bits")` if `self.cfg.polar_bits` is neither `2` nor `4`.
   - `crates/compute-plane/src/turboquant.rs:98-107` (and `asymmetric_attention_scores` at `158-165`):
+
     ```rust
     let decode_row = |idx: usize| -> Vec<f32> {
         let norm_f16 = batch.norms_f16[idx];
@@ -100,6 +105,7 @@ The `harmony` codebase demonstrates strong engineering discipline in several cor
         let p_slice = &batch.polar_data[idx * p_bytes..(idx + 1) * p_bytes];
         let q_slice = &batch.qjl_data[idx * q_bytes..(idx + 1) * q_bytes];
     ```
+
   - `crates/compute-plane/src/candle_backend/kv_state.rs:681-721` (`KvCacheManager::import_snapshot`) & `crates/node-daemon/src/handler.rs:1109-1143`:
     `Message::ImportKvSnapshotRequest` accepts `KvSessionSnapshot` over QUIC and passes `layer.keys_tq` / `layer.values_tq` directly into `import_snapshot` without calling any structural validator.
 - **Impact & Attack Vector:**
@@ -204,17 +210,23 @@ The `harmony` codebase demonstrates strong engineering discipline in several cor
 - **Exact Fix for Hydrogen:**
   1. Update `installCommand` in `../website_swarm/src/lib/downloads.ts` for every prebuilt platform so checksum verification against `SHA256SUMS.txt` is enforced **before** `chmod +x` / execution:
      - **Linux (`sha256sum`):**
+
        ```bash
        curl -fsSLO https://github.com/harmony-sovereign/harmony/releases/latest/download/harmony-linux-x86_64 && curl -fsSLO https://github.com/harmony-sovereign/harmony/releases/latest/download/SHA256SUMS.txt && grep '  harmony-linux-x86_64$' SHA256SUMS.txt | sha256sum -c - && chmod +x harmony-linux-x86_64 && mv harmony-linux-x86_64 harmony && ./harmony
        ```
+
      - **macOS (`shasum -a 256`):**
+
        ```bash
        curl -fsSLO https://github.com/harmony-sovereign/harmony/releases/latest/download/harmony-macos-arm64 && curl -fsSLO https://github.com/harmony-sovereign/harmony/releases/latest/download/SHA256SUMS.txt && grep '  harmony-macos-arm64$' SHA256SUMS.txt | shasum -a 256 -c - && chmod +x harmony-macos-arm64 && mv harmony-macos-arm64 harmony && ./harmony
        ```
+
      - **Windows PowerShell (`Get-FileHash`):**
+
        ```powershell
        irm https://github.com/harmony-sovereign/harmony/releases/latest/download/harmony-windows-x86_64.exe -OutFile harmony-windows-x86_64.exe; irm https://github.com/harmony-sovereign/harmony/releases/latest/download/SHA256SUMS.txt -OutFile SHA256SUMS.txt; $exp = (Select-String '  harmony-windows-x86_64\.exe$' SHA256SUMS.txt).Line.Split(' ')[0]; if ((Get-FileHash harmony-windows-x86_64.exe -Algorithm SHA256).Hash.ToLower() -ne $exp) { throw 'SHA-256 mismatch!' }; Move-Item -Force harmony-windows-x86_64.exe harmony.exe; .\harmony.exe
        ```
+
   2. Pin release download URLs to `https://github.com/harmony-sovereign/harmony/releases/download/${HARMONY_RELEASE_VERSION}` (version-pinned rather than mutable `/releases/latest/download`) so the displayed version pill (`v0.1.0`) always matches the fetched binary and checksum file.
 
 ---
@@ -521,6 +533,7 @@ The `harmony` codebase demonstrates strong engineering discipline in several cor
   2. **`../website_swarm/`:**
      - Self-host `IBM Plex Mono`, `Instrument Sans`, and `Space Grotesk` `.woff2` files under `website_swarm/static/fonts/` (or `@fontsource/*` bundled at build time by Vite) and remove `fonts.googleapis.com` / `fonts.gstatic.com` from `src/app.html`.
      - Enable SvelteKit static hash CSP in `../website_swarm/svelte.config.js`:
+
        ```js
        csp: {
          mode: 'hash',
@@ -537,6 +550,7 @@ The `harmony` codebase demonstrates strong engineering discipline in several cor
          }
        }
        ```
+
      - Add `<meta name="referrer" content="strict-origin-when-cross-origin" />` in `../website_swarm/src/app.html` (and a `static/_headers` file for Cloudflare/Netlify hosts alongside GitHub Pages `<meta>` CSP).
 
 ---
@@ -745,7 +759,8 @@ The `harmony` codebase demonstrates strong engineering discipline in several cor
   - *Completion note:* Added `MAX_PDF_INPUT_BYTES` (32 MiB), `MAX_PDF_OBJECTS` (`25_000`), and `MAX_PDF_EXTRACTED_BYTES` (32 MiB) bounds in `crates/knowledge-plane/src/modality/{pdf.rs,pdf_safety.rs,mod.rs}` with pre-decompression `preflight_pdf_streams`, `lopdf_stream_filter` `/ObjStm` gating, indirect/direct `/Length` validation, cumulative `FlateDecode` + `ASCII85Decode` decompression budgets, `/LZWDecode` + nested `/FlateDecode` rejection, and synthetic-fallback budget enforcement. Created `crates/knowledge-plane/src/knowledge_fs.rs` (`MAX_INDEXABLE_FILE_BYTES = 64 MiB`, `is_excluded_secret_or_hidden_name`, `collect_indexable_files`, `read_contained_knowledge_file`), re-exported from `crates/knowledge-plane/src/{local_store.rs,lib.rs}`, enforcing canonical root containment, symlink exclusion (`symlink_metadata().file_type().is_symlink()`), dotfile/secret-extension filtering (`.env`, `.key`, `.pem`, `id_rsa`, `id_ed25519`, etc.), and bounded file reads across `crates/node-daemon/src/rag.rs` and `crates/harmony-node/src/lib.rs`. Added regression tests in `crates/knowledge-plane/src/modality/tests.rs` and `crates/knowledge-plane/src/local_store_tests.rs`. Files changed: `crates/knowledge-plane/src/{knowledge_fs.rs,lib.rs,local_store.rs,local_store_tests.rs,modality/{mod.rs,pdf.rs,pdf_safety.rs,tests.rs}}`, `crates/node-daemon/src/rag.rs`, `crates/harmony-node/src/lib.rs`. Tests & checks run and passed: `cargo test -p knowledge-plane` (`modality::tests::test_pdf_extractor_rejects_oversized_input_objects_and_decompression_bombs`, `local_store::tests::collect_indexable_files_enforces_containment_skips_symlinks_secrets_and_oversized`, 61 passed), `cargo test -p harmony-node` (4 passed), `cargo test -p node-daemon --lib rag` (20 passed), `cargo test -p node-daemon --test federated_rag_swarm --test rlm_subquery_swarm --test gateway_sdk_contracts`, `cargo fmt --all -- --check`, and `cargo clippy --workspace --all-targets -- -D warnings`.
 - [x] **`[HARM-SEC-015 & HARM-SEC-019]` Atomic `0600` + Windows DACLs + `zeroize`:** Add `zeroize` to workspace dependencies for `key_der`, `AdmissionConfig`, and `HttpApiState` tokens, and write all secret files via atomic `OpenOptionsExt::mode(0o600)` (Unix) + owner-only DACL (Windows).
   - *Completion note:* Extracted and generalized `crates/control-plane/src/secret_fs.rs` (`ensure_secret_parent_dir`, `write_secret_file_atomic`, `open_secret_append_file`, re-exported by `crates/control-plane/src/lib.rs`) using `OpenOptionsExt::mode(0o600)` + `set_permissions(0o600)` + `0o700` parent dirs on Unix, protected owner + `SYSTEM` + `Administrators` DACLs applied on open handles before writing on Windows, and symlink rejection. Applied `write_secret_file_atomic` / `open_secret_append_file` across `identity.key` & `node-identity.key.der` (`crates/control-plane/src/transport/tls.rs`), `receipt-signing.key` & `revoked-peers.txt` (`crates/control-plane/src/network/{mod.rs,receipt_key.rs}`), `node-profile.json` & `cluster.secret` (`crates/node-daemon/src/orchestrator/scanner.rs`), `config.toml` (`crates/node-daemon/src/cli/swarm_config.rs`), `export_credentials_file` (`crates/node-daemon/src/cli/launch.rs`), and `audit_log.rs`. Wired `zeroize.workspace = true` into `crates/node-daemon/Cargo.toml`, zeroized `key_der`/`buf`/`bytes`/`key_bytes` in `tls.rs`, derived `Zeroize` + `ZeroizeOnDrop` on `AdmissionConfig` (`crates/control-plane/src/network/admission.rs`), wrapped `HttpApiState::{api_key, cluster_secret}` in `Zeroizing<String>` (`crates/node-daemon/src/http_api/{mod.rs,credentials.rs}`), and wrapped transient secret generation/serialization buffers in `Zeroizing`. Files changed: `crates/control-plane/src/{lib.rs,secret_fs.rs,secret_fs_tests.rs,transport/{tls.rs,tests.rs},network/{mod.rs,admission.rs,receipt_key.rs,receipt_key_tests.rs,tests.rs}}`, `crates/node-daemon/{Cargo.toml,src/{audit_log.rs,audit_log_tests.rs,cli/{launch.rs,launch_tests.rs,swarm_config.rs,swarm_config_tests.rs},http_api/{mod.rs,credentials.rs,tests.rs},orchestrator/scanner.rs}}`. Tests & checks run and passed: `cargo test -p control-plane` (112 unit + 3 integration passed), `cargo test -p harmony-node` (4 passed), `cargo test -p node-daemon --lib` (236 passed), `cargo test -p node-daemon --test gateway_sdk_contracts --test http_chat_swarm --test cluster_key_admission_swarm --test governance_licensing` (37 passed), `cargo fmt --all -- --check`, and `cargo clippy --workspace --all-targets -- -D warnings`.
-- [ ] **`[HARM-SEC-016 & HARM-SEC-017]` Bound KV Cache, A2A Tasks & Per-Route Body Sizes:** Enforce `max_context_len` and resident byte budget in `KvCacheManager`, cap `a2a_tasks` at `1_024` entries, and lower default HTTP body limit to `2 MiB` (`32 MiB` on `/v1/rag/documents`).
+- [x] **`[HARM-SEC-016 & HARM-SEC-017]` Bound KV Cache, A2A Tasks & Per-Route Body Sizes:** Enforce `max_context_len` and resident byte budget in `KvCacheManager`, cap `a2a_tasks` at `1_024` entries, and lower default HTTP body limit to `2 MiB` (`32 MiB` on `/v1/rag/documents`).
+  - *Completion note:* Added `ProtocolError::InvalidActivation`, `MAX_ACTIVATION_RANK = 4`, `MAX_WIRE_SEQ_LEN = 32_768`, `checked_tensor_elements`, checked `encode_*` byte sizing, and `TensorPayload::{try_new, try_from_f32, try_from_f16, try_from_token_ids, checked_total_elements, validate_payload_bytes, validate_activation}` + hardened decoders (`from_bf16`, `from_int8_per_token`, `to_f32`, `to_f16_as_f32`, `to_bf16_as_f32`, `to_int8_per_token_as_f32`, `to_token_ids`) in `crates/protocol/src/{error.rs,lib.rs,activation.rs,types.rs}`. Enforced `max_context_len` (model `max_positions` capped at `32_768`), resident KV byte budget (`max_kv_cache_bytes` derived from pledged RAM/VRAM), and LRU idle-session eviction across `KvCacheManager` (`crates/compute-plane/src/cache.rs`), `CandleSliceBackend` (`crates/compute-plane/src/candle_backend/{mod.rs,kv_state.rs}`), `NodeHandler::{forward, verify, import_kv_snapshot}` (`crates/node-daemon/src/handler.rs`), `handle_disco_draft` (`crates/node-daemon/src/disco_settlement.rs`), and `Orchestrator` (`crates/node-daemon/src/orchestrator/{builders.rs,membership.rs,mod.rs}`). Capped `A2aTaskStore` at `MAX_A2A_TASKS = 1_024` (preferring completed/failed eviction before active FIFO) with per-task event/artifact size bounds (`crates/node-daemon/src/http_api/a2a.rs`), tiered `DefaultBodyLimit` (`2 MiB` default, `32 MiB` on `/v1/rag/documents` in `crates/node-daemon/src/http_api/mod.rs`), and gated `GET /.well-known/agent.json` behind `authorize_and_rate_limit` under `--air-gapped` or `--require-auth-agent-card` (`HARMONY_REQUIRE_AUTH_AGENT_CARD`). Files changed: `crates/protocol/src/{error.rs,lib.rs,activation.rs,types.rs,types_tests.rs}`, `crates/compute-plane/src/{cache.rs,cache_tests.rs,engine_tests.rs,candle_backend/{mod.rs,kv_state.rs,tests.rs}}`, `crates/node-daemon/src/{handler.rs,handler_tests.rs,disco_settlement.rs,cli/{mod.rs,config.rs,tests.rs},http_api/{mod.rs,a2a.rs,tests.rs},orchestrator/{mod.rs,builders.rs,membership.rs}}`, `crates/node-daemon/tests/{gateway_sdk_contracts.rs,local_swarm_pipeline.rs}`. Tests & checks run and passed: `cargo test -p protocol` (36 passed including `test_tensor_payload_validation_rejects_bad_rank_overflow_and_bounds`), `cargo test -p compute-plane` (78 passed including `cache::tests::test_kv_cache_manager_enforces_max_context_len_and_lru_byte_budget` and `candle_backend::tests::context_window_overflow_returns_invalid_activation_and_lru_byte_budget_bounds_kv_memory`), `cargo test -p harmony-node` (4 passed), `cargo test -p node-daemon --lib` (239 passed including `handler::tests::forward_and_verify_reject_invalid_activations_and_bound_kv_sessions`, `http_api::tests::a2a_task_store_evicts_past_1024_preferring_completed_tasks_and_caps_artifacts`, and `cli::tests::require_auth_agent_card_flag_and_env_parse_correctly`), `cargo test -p node-daemon --test gateway_sdk_contracts --test local_swarm_pipeline --test http_chat_swarm --test elastic_scaling_swarm --test lora_and_pd_swarm --test candle_swarm --test wire_quantization_pipeline` (48 passed including `test_http_body_limits_tiered_and_agent_card_auth_gated`), `cargo fmt --all -- --check`, and `cargo clippy --workspace --all-targets -- -D warnings`.
 - [ ] **`[HARM-SEC-018]` RAG Prompt-Injection Delimiters & Special-Token Sanitization:** Neutralize raw chat-template control tokens (`<|im_start|>`, `<|im_end|>`, `<|eot_id|>`, etc.) in retrieved RAG chunks and wrap non-empty RAG passages in `<untrusted_context>` delimiters (keeping empty-RAG `"Context:\n"` omission intact).
 - [ ] **`[HARM-SEC-022]` SDK `node-profile.json` Token Discovery & Remote HTTP Warning:** Extend TS/Python SDK auto-discovery to read `api_token` from `<dataDir>/node-profile.json` and guard against sending Bearer tokens over non-loopback `http://` unless `allowInsecureHttp` is set.
 - [ ] **`[HARM-SEC-035]` Remove `8.8.8.8` DNS Fallback & Harden A2A Task IDs:** Remove the `ResolverConfig::default()` (`8.8.8.8`) fallback in `crates/control-plane/src/network/lan_dns.rs:276-284`, generate 128-bit `getrandom` hex IDs for `SessionId` and A2A tasks (`crates/node-daemon/src/http_api/a2a.rs:189-207, 352-366`), return `409 Conflict` when caller-supplied `req.id` already exists, and add unit tests.

@@ -31,6 +31,20 @@ pub(super) struct BuiltEngine {
     pub(super) layer_mem_mb: Option<u32>,
     /// Prefer `Fp16` on `<= 15 ms` LAN hops for full-scale LLM hidden states.
     pub(super) prefer_lan_fp16: bool,
+    /// Model's `max_position_embeddings` capped at [`protocol::MAX_WIRE_SEQ_LEN`], if known.
+    pub(super) max_context_len: Option<u32>,
+}
+
+/// Derive a safe resident KV-cache byte budget from the node's pledged VRAM or RAM.
+pub(super) fn derive_max_kv_cache_bytes(pledge: &ResourcePledge) -> u64 {
+    let half_mb = if pledge.vram_mb > 0 {
+        u64::from(pledge.vram_mb) / 2
+    } else if pledge.ram_mb > 0 {
+        u64::from(pledge.ram_mb) / 2
+    } else {
+        return compute_plane::cache::DEFAULT_MAX_KV_CACHE_BYTES;
+    };
+    half_mb.max(256).saturating_mul(1024 * 1024)
 }
 
 /// Default VRAM pledge (in GB) when `cuda` or `metal` kernels are compiled and
@@ -167,6 +181,7 @@ pub(super) async fn build_engine(
         let kv_quant = config.kv_quant;
         let lora_cache_mb = config.lora_cache_mb;
         let cpu_auto_tq = pledge.vram_mb == 0;
+        let max_kv_bytes = derive_max_kv_cache_bytes(pledge);
         let tok_ref = tokenizer.clone();
         // Reading headers and parsing config is blocking file I/O.
         let open_res = tokio::task::spawn_blocking(move || {
@@ -174,6 +189,7 @@ pub(super) async fn build_engine(
                 b.with_kv_quant_mode(kv_quant)
                     .with_ram_constrained_auto(cpu_auto_tq)
                     .with_lora_cache_mb(lora_cache_mb)
+                    .with_max_kv_cache_bytes(max_kv_bytes)
                     .with_tokenizer(tok_ref.as_ref())
             })
         })
@@ -205,6 +221,11 @@ pub(super) async fn build_engine(
                     model_vocab: Some(cfg.vocab_size),
                     layer_mem_mb: Some(cfg.estimated_layer_mb()),
                     prefer_lan_fp16: cfg.hidden_size > 256,
+                    max_context_len: Some(
+                        u32::try_from(cfg.max_positions)
+                            .unwrap_or(u32::MAX)
+                            .min(protocol::MAX_WIRE_SEQ_LEN),
+                    ),
                 });
             }
             Err(err) => {
@@ -215,6 +236,7 @@ pub(super) async fn build_engine(
         let cfg = backend.config();
         let layer_mb = cfg.estimated_layer_mb();
         let prefer_lan_fp16 = cfg.hidden_size > 256;
+        let max_context_len = u32::try_from(backend.max_context_len()).ok();
         info!(
             layers = cfg.n_layers,
             hidden = cfg.hidden_size,
@@ -230,6 +252,7 @@ pub(super) async fn build_engine(
             engine: Box::new(backend),
             kind: EngineKind::Candle,
             answerer: None,
+            max_context_len,
         });
     }
 
@@ -263,6 +286,7 @@ pub(super) async fn build_engine(
             model_vocab: Some(metadata.vocab_size),
             layer_mem_mb: Some(metadata.layer_mem_mb),
             prefer_lan_fp16: true,
+            max_context_len: None,
         });
     }
 
@@ -284,6 +308,7 @@ pub(super) async fn build_engine(
                 model_vocab: None,
                 layer_mem_mb: None,
                 prefer_lan_fp16: false,
+                max_context_len: None,
             });
         }
         #[cfg(not(feature = "llama-cpp"))]
@@ -333,6 +358,7 @@ pub(super) async fn build_engine(
             model_vocab: None,
             layer_mem_mb: None,
             prefer_lan_fp16: false,
+            max_context_len: None,
         });
     }
 
@@ -359,6 +385,7 @@ pub(super) async fn build_engine(
         model_vocab: None,
         layer_mem_mb: None,
         prefer_lan_fp16: false,
+        max_context_len: None,
     })
 }
 

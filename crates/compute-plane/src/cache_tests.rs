@@ -181,3 +181,37 @@ fn test_prefix_kv_cache_exports_kv_compass_bloom() {
     assert!(protocol::kv_bloom_contains(&bloom, expected_hashes[0]));
     assert!(protocol::kv_bloom_contains(&bloom, expected_hashes[1]));
 }
+
+#[test]
+fn test_kv_cache_manager_enforces_max_context_len_and_lru_byte_budget() {
+    let mut manager = KvCacheManager::with_limits(4, 100, 1024);
+    manager.set_bytes_per_token_estimate(100);
+
+    // Context bound validation
+    assert!(manager.validate_request_bounds(90, 10).is_ok());
+    assert!(matches!(
+        manager.validate_request_bounds(90, 11),
+        Err(protocol::ProtocolError::InvalidActivation(_))
+    ));
+    assert!(matches!(
+        manager.validate_request_bounds(u32::MAX, 1),
+        Err(protocol::ProtocolError::InvalidActivation(_))
+    ));
+
+    // Insert 3 sessions consuming 400 + 400 + 400 = 1200 bytes > 1024 byte budget
+    for s in [1u64, 2, 3] {
+        let sid = SessionId(s);
+        manager.get_or_create(sid, 1024).unwrap(); // clamped to max_context_len = 100
+        manager.append(sid, 4).unwrap();
+        if let Some(cache) = manager.sessions.get_mut(&sid) {
+            cache.last_touched = Instant::now() - Duration::from_secs(10 - s);
+        }
+    }
+    assert_eq!(manager.resident_kv_bytes(), 1200);
+    let evicted = manager.evict_lru_if_needed(Some(SessionId(3)));
+    assert_eq!(evicted, vec![SessionId(1)]);
+    assert_eq!(manager.resident_kv_bytes(), 800);
+    assert!(manager.current_offset(SessionId(1)).is_err());
+    assert_eq!(manager.current_offset(SessionId(2)).unwrap(), 4);
+    assert_eq!(manager.current_offset(SessionId(3)).unwrap(), 4);
+}

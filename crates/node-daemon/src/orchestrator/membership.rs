@@ -219,6 +219,7 @@ impl Orchestrator {
                 let kv_quant = self.config.kv_quant;
                 let lora_cache_mb = self.config.lora_cache_mb;
                 let cpu_auto_tq = self.pledge.vram_mb == 0;
+                let max_kv_bytes = super::builders::derive_max_kv_cache_bytes(&self.pledge);
                 let tok_ref = self.tokenizer.clone();
                 let candle = tokio::task::spawn_blocking(move || {
                     CandleSliceBackend::from_file_with_security(&path, preference, &security).map(
@@ -226,6 +227,7 @@ impl Orchestrator {
                             b.with_kv_quant_mode(kv_quant)
                                 .with_ram_constrained_auto(cpu_auto_tq)
                                 .with_lora_cache_mb(lora_cache_mb)
+                                .with_max_kv_cache_bytes(max_kv_bytes)
                                 .with_early_exit_enabled(early_exit_enabled)
                                 .with_tokenizer(tok_ref.as_ref())
                         },
@@ -239,6 +241,9 @@ impl Orchestrator {
                         cache_dir.display()
                     )
                 })?;
+                self.handler.set_max_context_len(
+                    u32::try_from(candle.max_context_len()).unwrap_or(protocol::MAX_WIRE_SEQ_LEN),
+                );
                 *engine.lock().await = Box::new(candle);
             } else if self.config.p2p_weights {
                 if let Some(model_path) = self.config.candle_model.clone() {
@@ -258,6 +263,7 @@ impl Orchestrator {
                         let kv_quant = self.config.kv_quant;
                         let lora_cache_mb = self.config.lora_cache_mb;
                         let cpu_auto_tq = self.pledge.vram_mb == 0;
+                        let max_kv_bytes = super::builders::derive_max_kv_cache_bytes(&self.pledge);
                         let tok_ref = self.tokenizer.clone();
                         let candle = tokio::task::spawn_blocking(move || {
                             CandleSliceBackend::from_file_with_security(
@@ -267,6 +273,7 @@ impl Orchestrator {
                                 b.with_kv_quant_mode(kv_quant)
                                     .with_ram_constrained_auto(cpu_auto_tq)
                                     .with_lora_cache_mb(lora_cache_mb)
+                                    .with_max_kv_cache_bytes(max_kv_bytes)
                                     .with_early_exit_enabled(early_exit_enabled)
                                     .with_tokenizer(tok_ref.as_ref())
                             })
@@ -276,6 +283,10 @@ impl Orchestrator {
                         .with_context(|| {
                             format!("opening candle model directory {}", model_path.display())
                         })?;
+                        self.handler.set_max_context_len(
+                            u32::try_from(candle.max_context_len())
+                                .unwrap_or(protocol::MAX_WIRE_SEQ_LEN),
+                        );
                         *engine.lock().await = Box::new(candle);
                     }
                     let model_id = model_path

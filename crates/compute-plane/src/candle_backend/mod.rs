@@ -79,6 +79,8 @@ pub enum CandleError {
     Weights(String),
     #[error("candle engine: {0}")]
     Engine(String),
+    #[error("invalid activation: {0}")]
+    InvalidActivation(String),
     #[error("tensor math: {0}")]
     Tensor(#[from] candle_core::Error),
     #[error("i/o: {0}")]
@@ -89,6 +91,7 @@ impl From<CandleError> for ProtocolError {
     fn from(e: CandleError) -> Self {
         match e {
             CandleError::Engine(m) if m.starts_with("unsupported") => ProtocolError::Unsupported(m),
+            CandleError::InvalidActivation(m) => ProtocolError::InvalidActivation(m),
             other => ProtocolError::Backend(other.to_string()),
         }
     }
@@ -104,6 +107,10 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(super) fn engine_err(msg: impl Into<String>) -> CandleError {
     CandleError::Engine(msg.into())
+}
+
+pub(super) fn invalid_activation(msg: impl Into<String>) -> CandleError {
+    CandleError::InvalidActivation(msg.into())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -317,6 +324,32 @@ impl CandleSliceBackend {
 
     pub fn kv_memory_stats(&self) -> KvMemoryStats {
         lock(&self.inner).kv_memory_stats()
+    }
+
+    /// Configure the resident KV cache byte budget across all active sessions.
+    pub fn with_max_kv_cache_bytes(self, max_bytes: u64) -> Self {
+        lock(&self.inner).max_kv_cache_bytes = max_bytes.max(1);
+        self
+    }
+
+    /// Configure the maximum context length enforced for `sequence_offset + seq_len`.
+    pub fn with_max_context_len(self, max_context_len: usize) -> Self {
+        let mut inner = lock(&self.inner);
+        inner.max_context_len = max_context_len.min(inner.cfg.max_positions).max(1);
+        drop(inner);
+        self
+    }
+
+    pub fn max_kv_cache_bytes(&self) -> u64 {
+        lock(&self.inner).max_kv_cache_bytes
+    }
+
+    pub fn resident_kv_bytes(&self) -> u64 {
+        lock(&self.inner).resident_kv_bytes()
+    }
+
+    pub fn max_context_len(&self) -> usize {
+        lock(&self.inner).max_context_len
     }
 
     pub fn prefix_cache_hits(&self) -> u64 {

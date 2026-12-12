@@ -15,7 +15,10 @@ pub mod traits;
 pub mod turboquant;
 pub mod types;
 
-pub use activation::{ACTIVATION_HEADER_BYTES, ACTIVATION_MAGIC, ACTIVATION_WIRE_VERSION};
+pub use activation::{
+    ACTIVATION_HEADER_BYTES, ACTIVATION_MAGIC, ACTIVATION_WIRE_VERSION, MAX_ACTIVATION_RANK,
+    MAX_WIRE_SEQ_LEN,
+};
 pub use error::{ProtocolError, Result};
 pub use messages::*;
 pub use traits::*;

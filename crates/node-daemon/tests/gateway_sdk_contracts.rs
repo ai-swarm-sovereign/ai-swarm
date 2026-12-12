@@ -2388,6 +2388,123 @@ async fn test_air_gapped_gateway_exposes_status_flag_and_blocks_remote_recommend
         0
     );
 
+    let unauth_card = http
+        .get(format!("{base_url}/.well-known/agent.json"))
+        .send()
+        .await
+        .expect("airgap unauth agent card");
+    assert_eq!(unauth_card.status().as_u16(), 401);
+
     gateway.shutdown().await;
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn test_http_body_limits_tiered_and_agent_card_auth_gated() {
+    let gateway = Orchestrator::start(Config {
+        mode: NodeMode::Hybrid,
+        listen_addr: "127.0.0.1:0".into(),
+        probe_environment: false,
+        total_layers: Some(8),
+        ..Config::default()
+    })
+    .await
+    .expect("start gateway");
+
+    let embedder = Arc::new(DeterministicHashEmbedder::new(HASH_EMBEDDING_DIM));
+    let store = LocalVectorStore::new_turboquant(embedder.id(), HASH_EMBEDDING_DIM);
+    let knowledge = Arc::new(KnowledgeState::new(store));
+    let api_key = "tiered-limit-secret-token".to_string();
+
+    let state = HttpApiState::new(
+        gateway.network().clone(),
+        ClientConfig {
+            total_layers: 8,
+            ..ClientConfig::default()
+        },
+        None,
+        gateway.drafter(),
+        load_tokenizer(None).expect("tokenizer"),
+        Duration::from_secs(2),
+        16,
+        vec!["swarm-auto".to_string()],
+        gateway.peer_id().clone(),
+        Some(8),
+        Some(api_key.clone()),
+        None,
+    )
+    .with_knowledge_engine(embedder, Some(knowledge))
+    .with_require_auth_agent_card(true);
+
+    let addr = free_addr();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server = spawn_http_api(state, addr, shutdown_rx);
+    let base_url = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    for _ in 0..40 {
+        if http.get(format!("{base_url}/healthz")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1. /.well-known/agent.json rejects unauthenticated callers when require_auth_agent_card=true
+    let unauth_card = http
+        .get(format!("{base_url}/.well-known/agent.json"))
+        .send()
+        .await
+        .expect("unauth agent card");
+    assert_eq!(unauth_card.status().as_u16(), 401);
+
+    let auth_card = http
+        .get(format!("{base_url}/.well-known/agent.json"))
+        .bearer_auth(&api_key)
+        .send()
+        .await
+        .expect("auth agent card");
+    assert_eq!(auth_card.status().as_u16(), 200);
+
+    // 2. >2 MiB body on /v1/chat/completions and /v1/a2a/tasks returns 413 Payload Too Large
+    let big_text = "x".repeat(2_500_000);
+    let chat_oversized = http
+        .post(format!("{base_url}/v1/chat/completions"))
+        .bearer_auth(&api_key)
+        .json(&json!({
+            "model": "swarm-auto",
+            "messages": [{"role": "user", "content": big_text}]
+        }))
+        .send()
+        .await
+        .expect("oversized chat");
+    assert_eq!(chat_oversized.status().as_u16(), 413);
+
+    let a2a_oversized = http
+        .post(format!("{base_url}/v1/a2a/tasks"))
+        .bearer_auth(&api_key)
+        .json(&json!({
+            "query": big_text
+        }))
+        .send()
+        .await
+        .expect("oversized a2a");
+    assert_eq!(a2a_oversized.status().as_u16(), 413);
+
+    // 3. >2 MiB (2.5 MiB) upload on POST /v1/rag/documents succeeds within the 32 MiB upload tier
+    let rag_upload = http
+        .post(format!("{base_url}/v1/rag/documents"))
+        .bearer_auth(&api_key)
+        .json(&json!({
+            "filename": "large-doc.txt",
+            "content": format!("Sovereign gateway RAG upload marker. {}", "token ".repeat(420_000)),
+            "tags": ["limit-test"]
+        }))
+        .send()
+        .await
+        .expect("2.5 MiB rag upload");
+    assert_eq!(rag_upload.status().as_u16(), 200);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+    gateway.shutdown().await;
 }

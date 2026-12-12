@@ -1199,3 +1199,22 @@ fn rag_access_control_flags_and_defaults_parse_correctly() {
         vec!["p1".to_string(), "p2".to_string()]
     );
 }
+
+#[test]
+fn require_auth_agent_card_flag_and_env_parse_correctly() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_REQUIRE_AUTH_AGENT_CARD");
+
+    let defaults: Config = parse(&[]).unwrap().into();
+    assert!(!defaults.require_auth_agent_card);
+
+    let cli_cfg: Config = parse(&["--require-auth-agent-card", "serve"])
+        .unwrap()
+        .into();
+    assert!(cli_cfg.require_auth_agent_card);
+
+    std::env::set_var("HARMONY_REQUIRE_AUTH_AGENT_CARD", "1");
+    let env_cfg: Config = parse(&["serve"]).unwrap().into();
+    std::env::remove_var("HARMONY_REQUIRE_AUTH_AGENT_CARD");
+    assert!(env_cfg.require_auth_agent_card);
+}

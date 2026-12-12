@@ -657,3 +657,78 @@ async fn rag_private_and_allowed_peers_enforce_read_isolation() {
         Some(RpcErrorCode::Rejected)
     );
 }
+
+#[tokio::test]
+async fn forward_and_verify_reject_invalid_activations_and_bound_kv_sessions() {
+    // 1. Sequence offset + seq_len > max_context_len and rank > 4 fail fast with BadRequest
+    let h = handler(false).await.with_kv_budget(16, 1024 * 1024);
+    assert_eq!(
+        code(&h.handle(&"p".into(), forward_req(12, 5, RANGE)).await),
+        Some(RpcErrorCode::BadRequest)
+    );
+
+    let bad_rank_req = Message::ForwardRequest(ForwardRequest {
+        session_id: SessionId(2),
+        sequence_offset: SequenceOffset(0),
+        layer_range: RANGE,
+        activations: TensorPayload::new(vec![1, 1, 1, 1, 4], DataType::Fp32, vec![0u8; 16]),
+        remaining_hops: vec![],
+        verify_draft_tokens: None,
+        discard_output: false,
+        repetition_penalty: 1.0,
+        penalty_tokens: vec![],
+        draft_id: None,
+        draft_probs: vec![],
+        adapter_id: None,
+        early_exit_threshold: 1.0,
+        grammar: None,
+        prompt_token_len: 0,
+        wire_dtype: None,
+    });
+    assert_eq!(
+        code(&h.handle(&"p".into(), bad_rank_req).await),
+        Some(RpcErrorCode::BadRequest)
+    );
+
+    let verify_oob = Message::VerifyBatchRequest(VerifyBatchRequest {
+        batch: SpeculativeBatch {
+            tokens: vec![1, 2],
+            session_id: SessionId(3),
+            sequence_offset: 14,
+        },
+        activations: TensorPayload::from_f32(vec![1, 3, 4], &[0.1; 12]).with_sequence_offset(14),
+        repetition_penalty: 1.0,
+        penalty_tokens: vec![],
+        adapter_id: None,
+        grammar: None,
+        prompt_token_len: 0,
+    });
+    assert_eq!(
+        code(&h.handle(&"p".into(), verify_oob).await),
+        Some(RpcErrorCode::BadRequest)
+    );
+
+    // 2. Tight KV byte budget evicts oldest LRU sessions automatically
+    // Default KvCacheManager estimate is 64 KiB/token -> 4 tokens = 256 KiB/session.
+    // With 300 KiB budget, at most 1 session of 4 tokens fits.
+    let bounded = handler(false).await.with_kv_budget(32, 300 * 1024);
+    let mut r1 = forward_req(0, 4, RANGE);
+    if let Message::ForwardRequest(ref mut inner) = r1 {
+        inner.session_id = SessionId(100);
+    }
+    assert!(matches!(
+        bounded.handle(&"p".into(), r1).await,
+        Message::ForwardResponse(_)
+    ));
+    assert_eq!(bounded.active_sessions().await, 1);
+
+    let mut r2 = forward_req(0, 4, RANGE);
+    if let Message::ForwardRequest(ref mut inner) = r2 {
+        inner.session_id = SessionId(101);
+    }
+    assert!(matches!(
+        bounded.handle(&"p".into(), r2).await,
+        Message::ForwardResponse(_)
+    ));
+    assert_eq!(bounded.active_sessions().await, 1);
+}

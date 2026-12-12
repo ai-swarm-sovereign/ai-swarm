@@ -188,12 +188,145 @@ impl TensorPayload {
     }
 
     pub fn total_elements(&self) -> usize {
-        self.shape.iter().map(|&x| x as usize).product()
+        if self.shape.is_empty() {
+            return 0;
+        }
+        self.shape
+            .iter()
+            .try_fold(1usize, |acc, &x| acc.checked_mul(x as usize))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Checked element count enforcing `shape.len() <= MAX_ACTIVATION_RANK` (`4`).
+    pub fn checked_total_elements(&self) -> Result<usize> {
+        crate::activation::checked_tensor_elements(&self.shape)
+    }
+
+    /// Construct a [`TensorPayload`] while enforcing `shape.len() <= 4`, checked element
+    /// count, and exact payload byte length for the declared [`DataType`].
+    pub fn try_new(shape: Vec<u32>, dtype: DataType, data: impl Into<Bytes>) -> Result<Self> {
+        let payload = Self::new(shape, dtype, data);
+        payload.validate_payload_bytes()?;
+        Ok(payload)
+    }
+
+    /// Validate `shape.len() <= 4`, checked element count, and exact payload byte length.
+    pub fn validate_payload_bytes(&self) -> Result<usize> {
+        let elems = self.checked_total_elements()?;
+        let expected_bytes = match self.dtype {
+            DataType::Fp32 | DataType::TokenIds => elems
+                .checked_mul(4)
+                .ok_or_else(|| ProtocolError::InvalidActivation("byte size overflow".into()))?,
+            DataType::Fp16 | DataType::Bf16 => elems
+                .checked_mul(2)
+                .ok_or_else(|| ProtocolError::InvalidActivation("byte size overflow".into()))?,
+            DataType::Int8 { .. } => elems,
+            DataType::Int4 { .. } | DataType::HadamardInt4 { .. } => elems.div_ceil(2),
+            DataType::Int8PerToken => {
+                if elems == 0 {
+                    0
+                } else {
+                    let hidden_dim = self.shape.last().copied().unwrap_or(0) as usize;
+                    let rows = if self.shape.len() >= 2 && hidden_dim > 0 {
+                        elems / hidden_dim
+                    } else if hidden_dim > 0 {
+                        1
+                    } else {
+                        0
+                    };
+                    rows.checked_mul(4)
+                        .and_then(|s| s.checked_add(elems))
+                        .ok_or_else(|| {
+                            ProtocolError::InvalidActivation(
+                                "Int8PerToken byte size overflow".into(),
+                            )
+                        })?
+                }
+            }
+        };
+        if self.data.len() != expected_bytes {
+            return Err(ProtocolError::InvalidActivation(format!(
+                "{:?} payload length {} does not match expected {expected_bytes} for shape {:?}",
+                self.dtype,
+                self.data.len(),
+                self.shape
+            )));
+        }
+        Ok(elems)
+    }
+
+    /// Validate tensor shape, element count, payload byte length, and sequence bounds
+    /// against `max_context_len`, returning `seq_len` (`shape.get(1).copied().unwrap_or(0)`).
+    pub fn validate_activation(
+        &self,
+        max_context_len: u32,
+        check_seq_plus_offset: bool,
+    ) -> Result<u32> {
+        self.validate_payload_bytes()?;
+        let seq_len = self.shape.get(1).copied().unwrap_or(0);
+        if seq_len > max_context_len {
+            return Err(ProtocolError::InvalidActivation(format!(
+                "activation seq_len {seq_len} exceeds max_context_len {max_context_len}"
+            )));
+        }
+        if check_seq_plus_offset {
+            let end = self.sequence_offset.checked_add(seq_len).ok_or_else(|| {
+                ProtocolError::InvalidActivation(format!(
+                    "sequence_offset {} + seq_len {seq_len} overflows u32",
+                    self.sequence_offset
+                ))
+            })?;
+            if end > max_context_len {
+                return Err(ProtocolError::InvalidActivation(format!(
+                    "positions {}..{end} exceed max_context_len {max_context_len}",
+                    self.sequence_offset
+                )));
+            }
+        } else if self.sequence_offset > max_context_len {
+            return Err(ProtocolError::InvalidActivation(format!(
+                "sequence_offset {} exceeds max_context_len {max_context_len}",
+                self.sequence_offset
+            )));
+        }
+        Ok(seq_len)
     }
 
     pub fn with_sequence_offset(mut self, offset: u32) -> Self {
         self.sequence_offset = offset;
         self
+    }
+
+    /// Checked constructor for an `Fp32` payload enforcing `shape.len() <= 4` and element count match.
+    pub fn try_from_f32(shape: Vec<u32>, values: &[f32]) -> Result<Self> {
+        let total = crate::activation::checked_tensor_elements(&shape)?;
+        if values.len() != total {
+            return Err(ProtocolError::InvalidActivation(format!(
+                "Fp32 value count {} != expected {total} for shape {shape:?}",
+                values.len()
+            )));
+        }
+        Ok(Self::from_f32(shape, values))
+    }
+
+    /// Checked constructor for an `Fp16` payload enforcing `shape.len() <= 4` and element count match.
+    pub fn try_from_f16(shape: Vec<u32>, values: &[f32]) -> Result<Self> {
+        let total = crate::activation::checked_tensor_elements(&shape)?;
+        if values.len() != total {
+            return Err(ProtocolError::InvalidActivation(format!(
+                "Fp16 value count {} != expected {total} for shape {shape:?}",
+                values.len()
+            )));
+        }
+        Ok(Self::from_f16(shape, values))
+    }
+
+    /// Checked constructor for a `TokenIds` payload of shape `[1, n]`.
+    pub fn try_from_token_ids(tokens: &[u32]) -> Result<Self> {
+        let len = u32::try_from(tokens.len()).map_err(|_| {
+            ProtocolError::InvalidActivation("TokenIds length exceeds u32::MAX".into())
+        })?;
+        let data = Self::from_token_ids(tokens).data;
+        Self::try_new(vec![1, len], DataType::TokenIds, data)
     }
 
     /// Build an `Fp32` payload (little-endian) from raw floats.
@@ -269,6 +402,13 @@ impl TensorPayload {
 
     /// Build a `Bf16` payload (little-endian Brain Float16) from `f32` values.
     pub fn from_bf16(shape: Vec<u32>, values: &[f32]) -> Result<Self> {
+        let total = crate::activation::checked_tensor_elements(&shape)?;
+        if values.len() != total {
+            return Err(ProtocolError::InvalidActivation(format!(
+                "Bf16 value count {} != expected {total} for shape {shape:?}",
+                values.len()
+            )));
+        }
         let data = crate::activation::encode_bf16_bytes(values)?;
         Ok(Self::new(shape, DataType::Bf16, data))
     }
@@ -278,16 +418,19 @@ impl TensorPayload {
         if self.dtype != DataType::Bf16 {
             return Err(ProtocolError::UnsupportedDtype(format!("{:?}", self.dtype)));
         }
-        crate::activation::decode_bf16_bytes(&self.data, self.total_elements())
+        let elems = self.checked_total_elements()?;
+        crate::activation::decode_bf16_bytes(&self.data, elems)
     }
 
     /// Build an `Int8PerToken` payload (`[scales: T x f32 LE][quants: (T * H) x i8]`).
     pub fn from_int8_per_token(shape: Vec<u32>, values: &[f32]) -> Result<Self> {
-        let total: usize = if shape.is_empty() {
-            0
-        } else {
-            shape.iter().map(|&d| d as usize).product()
-        };
+        let total = crate::activation::checked_tensor_elements(&shape)?;
+        if values.len() != total {
+            return Err(ProtocolError::InvalidActivation(format!(
+                "Int8PerToken value count {} != expected {total} for shape {shape:?}",
+                values.len()
+            )));
+        }
         let hidden_dim = shape.last().copied().unwrap_or(0) as usize;
         let rows = if shape.len() >= 2 && hidden_dim > 0 {
             total / hidden_dim
@@ -305,7 +448,7 @@ impl TensorPayload {
         if self.dtype != DataType::Int8PerToken {
             return Err(ProtocolError::UnsupportedDtype(format!("{:?}", self.dtype)));
         }
-        let total = self.total_elements();
+        let total = self.checked_total_elements()?;
         let hidden_dim = self.shape.last().copied().unwrap_or(0) as usize;
         let rows = if self.shape.len() >= 2 && hidden_dim > 0 {
             total / hidden_dim
@@ -322,24 +465,13 @@ impl TensorPayload {
         if self.dtype != DataType::Fp32 {
             return Err(ProtocolError::UnsupportedDtype(format!("{:?}", self.dtype)));
         }
-        if !self.data.len().is_multiple_of(4) {
-            return Err(ProtocolError::TensorParse(format!(
-                "Fp32 payload length {} is not a multiple of 4",
-                self.data.len()
-            )));
-        }
-        Ok(self
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect())
+        let expected_elems = self.checked_total_elements()?;
+        crate::activation::decode_f32_bytes(&self.data, expected_elems)
     }
 
     /// Build an `Fp16` payload (little-endian IEEE-754 binary16) from `f32` values.
     pub fn from_f16(shape: Vec<u32>, values: &[f32]) -> Self {
-        let mut data = Vec::with_capacity(values.len() * 2);
+        let mut data = Vec::with_capacity(values.len().saturating_mul(2));
         for &v in values {
             data.extend_from_slice(&crate::turboquant::f32_to_f16_bits(v).to_le_bytes());
         }
@@ -351,9 +483,13 @@ impl TensorPayload {
         if self.dtype != DataType::Fp16 {
             return Err(ProtocolError::UnsupportedDtype(format!("{:?}", self.dtype)));
         }
-        if !self.data.len().is_multiple_of(2) {
+        let expected_elems = self.checked_total_elements()?;
+        let expected_bytes = expected_elems
+            .checked_mul(2)
+            .ok_or_else(|| ProtocolError::InvalidActivation("Fp16 byte length overflow".into()))?;
+        if self.data.len() != expected_bytes {
             return Err(ProtocolError::TensorParse(format!(
-                "Fp16 payload length {} is not a multiple of 2",
+                "Fp16 payload length {} does not match expected {expected_bytes}",
                 self.data.len()
             )));
         }
@@ -368,7 +504,7 @@ impl TensorPayload {
 
     /// Build a `TokenIds` payload of shape `[1, n]`.
     pub fn from_token_ids(tokens: &[u32]) -> Self {
-        let mut data = Vec::with_capacity(tokens.len() * 4);
+        let mut data = Vec::with_capacity(tokens.len().saturating_mul(4));
         for t in tokens {
             data.extend_from_slice(&t.to_le_bytes());
         }
@@ -380,9 +516,13 @@ impl TensorPayload {
         if self.dtype != DataType::TokenIds {
             return Err(ProtocolError::UnsupportedDtype(format!("{:?}", self.dtype)));
         }
-        if !self.data.len().is_multiple_of(4) {
+        let expected_elems = self.checked_total_elements()?;
+        let expected_bytes = expected_elems.checked_mul(4).ok_or_else(|| {
+            ProtocolError::InvalidActivation("TokenIds byte length overflow".into())
+        })?;
+        if self.data.len() != expected_bytes {
             return Err(ProtocolError::TensorParse(format!(
-                "TokenIds payload length {} is not a multiple of 4",
+                "TokenIds payload length {} does not match expected {expected_bytes}",
                 self.data.len()
             )));
         }

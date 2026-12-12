@@ -49,6 +49,10 @@ pub enum ProtocolError {
     /// Malformed, truncated, oversized, or version-mismatched length-prefixed wire frame.
     #[error("Wire frame error: {0}")]
     Frame(String),
+
+    /// Activation tensor payload violates rank, element-count, or context bounds.
+    #[error("Invalid activation payload: {0}")]
+    InvalidActivation(String),
 }
 
 /// Convenience result alias using [`ProtocolError`].

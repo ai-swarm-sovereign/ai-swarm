@@ -433,6 +433,7 @@ impl Orchestrator {
             model_vocab: None,
             layer_mem_mb: None,
             prefer_lan_fp16,
+            max_context_len: None,
         };
         Self::launch(
             config, profile, pledge, built, embedder, knowledge, drafter, tokenizer,
@@ -473,6 +474,7 @@ impl Orchestrator {
             model_vocab,
             layer_mem_mb,
             prefer_lan_fp16,
+            max_context_len,
         } = built;
         if let Some(explicit) = config.total_layers {
             if total_layers > 0 && explicit != total_layers {
@@ -535,6 +537,10 @@ impl Orchestrator {
             range.clone(),
             Arc::new(ActivationQuantizer::new(128)),
             config.enable_quantization,
+        )
+        .with_kv_budget(
+            max_context_len.unwrap_or(protocol::MAX_WIRE_SEQ_LEN),
+            builders::derive_max_kv_cache_bytes(&pledge),
         )
         .with_adapter_store(adapter_store)
         .with_kv_quant_mode(resolved_kv_mode)
@@ -1061,6 +1067,7 @@ impl Orchestrator {
             self.http_tls_enabled,
             self.config.allow_remote_credential_reveal,
         )
+        .with_require_auth_agent_card(self.config.require_auth_agent_card)
         .with_trusted_proxies(
             crate::http_api::parse_trusted_proxies(&self.config.trusted_proxies)
                 .unwrap_or_default(),

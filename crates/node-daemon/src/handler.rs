@@ -116,6 +116,8 @@ pub struct NodeHandler {
     rag_private: bool,
     /// Explicit peer IDs allowed to access this node's RAG store over QUIC (`--rag-allowed-peers`).
     rag_allowed_peers: HashSet<String>,
+    /// Maximum context length (`sequence_offset + seq_len`) enforced on wire activations.
+    max_context_len: AtomicU32,
 }
 
 fn normalize_rag_peer_id(raw: &str) -> Option<String> {
@@ -170,7 +172,34 @@ impl NodeHandler {
             allow_remote_rag_write: false,
             rag_private: false,
             rag_allowed_peers: HashSet::new(),
+            max_context_len: AtomicU32::new(protocol::MAX_WIRE_SEQ_LEN),
         }
+    }
+
+    /// Configure the maximum context length (`sequence_offset + seq_len`, capped at `32_768`)
+    /// and resident KV cache byte budget enforced by this handler.
+    pub fn with_kv_budget(self, max_context_len: u32, max_kv_cache_bytes: u64) -> Self {
+        let clamped_ctx = max_context_len.clamp(1, protocol::MAX_WIRE_SEQ_LEN);
+        self.max_context_len.store(clamped_ctx, Ordering::Release);
+        if let Ok(mut state) = self.state.try_lock() {
+            state.kv.set_limits(clamped_ctx, max_kv_cache_bytes.max(1));
+        }
+        self
+    }
+
+    /// Dynamically update the handler's `max_context_len` (clamped to `1..=MAX_WIRE_SEQ_LEN`).
+    pub fn set_max_context_len(&self, max_context_len: u32) {
+        let clamped_ctx = max_context_len.clamp(1, protocol::MAX_WIRE_SEQ_LEN);
+        self.max_context_len.store(clamped_ctx, Ordering::Release);
+        if let Ok(mut state) = self.state.try_lock() {
+            let budget = state.kv.max_kv_cache_bytes();
+            state.kv.set_limits(clamped_ctx, budget);
+        }
+    }
+
+    /// Active context-length cap enforced on `ForwardRequest` / `VerifyBatchRequest`.
+    pub(crate) fn max_context_len(&self) -> u32 {
+        self.max_context_len.load(Ordering::Acquire)
     }
 
     /// Configure the default wire activation dtype used when `ForwardRequest.wire_dtype` is `None`.
@@ -525,6 +554,26 @@ impl NodeHandler {
             }
         }
 
+        let max_ctx = self.max_context_len();
+        let check_seq_plus_offset =
+            activations.dtype != DataType::TokenIds || self.token_slice_input;
+        let validated_seq_len =
+            match activations.validate_activation(max_ctx, check_seq_plus_offset) {
+                Ok(s) => s,
+                Err(e) => return protocol_error(e),
+            };
+        let req_end = if check_seq_plus_offset {
+            sequence_offset.0.checked_add(validated_seq_len)
+        } else {
+            Some(sequence_offset.0)
+        };
+        if req_end.is_none_or(|end| end > max_ctx) {
+            return protocol_error(ProtocolError::InvalidActivation(format!(
+                "request sequence_offset {} + seq_len {validated_seq_len} exceeds max_context_len {max_ctx}",
+                sequence_offset.0
+            )));
+        }
+
         let input = if self.supports_native_wire_dtypes
             && matches!(
                 activations.dtype,
@@ -553,8 +602,19 @@ impl NodeHandler {
 
         let mut state = self.state.lock().await;
         if tracks_kv {
-            if let Err(e) = state.kv.get_or_create(session_id, KV_CAPACITY_TOKENS) {
-                return Message::error(RpcErrorCode::Internal, e.to_string());
+            let evicted = match state.kv.get_or_create_with_evictions(session_id, max_ctx) {
+                Ok((_, evicted)) => evicted,
+                Err(e) => return Message::error(RpcErrorCode::Internal, e.to_string()),
+            };
+            if !evicted.is_empty() {
+                let evicted_count = evicted.len() as u64;
+                let mut engine = state.engine.lock().await;
+                for victim in evicted {
+                    let _ = engine.evict_kv_cache(victim, 0).await;
+                }
+                self.stats
+                    .evicts
+                    .fetch_add(evicted_count, Ordering::Relaxed);
             }
             let cached = state.kv.current_offset(session_id).unwrap_or(0);
             if cached != sequence_offset.0 {
@@ -620,6 +680,17 @@ impl NodeHandler {
         if tracks_kv {
             if let Err(e) = state.kv.append(session_id, seq_len) {
                 return Message::error(RpcErrorCode::Internal, e.to_string());
+            }
+            let evicted = state.kv.evict_lru_if_needed(Some(session_id));
+            if !evicted.is_empty() {
+                let evicted_count = evicted.len() as u64;
+                let mut engine = state.engine.lock().await;
+                for victim in evicted {
+                    let _ = engine.evict_kv_cache(victim, 0).await;
+                }
+                self.stats
+                    .evicts
+                    .fetch_add(evicted_count, Ordering::Relaxed);
             }
         }
 
@@ -925,6 +996,26 @@ impl NodeHandler {
 
     async fn verify(&self, req: VerifyBatchRequest) -> Message {
         let session_id = req.batch.session_id;
+        let max_ctx = self.max_context_len();
+        let check_seq_plus_offset = req.activations.dtype != DataType::TokenIds;
+        let seq_len = match req
+            .activations
+            .validate_activation(max_ctx, check_seq_plus_offset)
+        {
+            Ok(s) => s,
+            Err(e) => return protocol_error(e),
+        };
+        let batch_end = if check_seq_plus_offset {
+            req.batch.sequence_offset.checked_add(seq_len)
+        } else {
+            Some(req.batch.sequence_offset)
+        };
+        if batch_end.is_none_or(|end| end > max_ctx) {
+            return protocol_error(ProtocolError::InvalidActivation(format!(
+                "VerifyBatchRequest sequence_offset {} + seq_len {seq_len} exceeds max_context_len {max_ctx}",
+                req.batch.sequence_offset
+            )));
+        }
         if let Some(ref aid) = req.adapter_id {
             if let Err(e) = crate::lora_sync::ensure_adapter_loaded(self, aid).await {
                 return *e;
@@ -1220,6 +1311,12 @@ impl NodeHandler {
 
     async fn import_kv_snapshot(&self, req: ImportKvSnapshotRequest) -> Message {
         let seq_len = req.snapshot.seq_len;
+        let max_ctx = self.max_context_len();
+        if seq_len > max_ctx {
+            return protocol_error(ProtocolError::InvalidActivation(format!(
+                "snapshot seq_len {seq_len} exceeds max_context_len {max_ctx}"
+            )));
+        }
         let mut state = self.state.lock().await;
         let res = {
             let mut engine = state.engine.lock().await;
@@ -1229,9 +1326,34 @@ impl NodeHandler {
         };
         match res {
             Ok(()) => {
-                let _ = state.kv.get_or_create(req.session_id, KV_CAPACITY_TOKENS);
+                if let Ok((_, evicted)) = state
+                    .kv
+                    .get_or_create_with_evictions(req.session_id, max_ctx)
+                {
+                    if !evicted.is_empty() {
+                        let evicted_count = evicted.len() as u64;
+                        let mut engine = state.engine.lock().await;
+                        for victim in evicted {
+                            let _ = engine.evict_kv_cache(victim, 0).await;
+                        }
+                        self.stats
+                            .evicts
+                            .fetch_add(evicted_count, Ordering::Relaxed);
+                    }
+                }
                 let _ = state.kv.evict_before(req.session_id, 0);
                 let _ = state.kv.append(req.session_id, seq_len);
+                let evicted = state.kv.evict_lru_if_needed(Some(req.session_id));
+                if !evicted.is_empty() {
+                    let evicted_count = evicted.len() as u64;
+                    let mut engine = state.engine.lock().await;
+                    for victim in evicted {
+                        let _ = engine.evict_kv_cache(victim, 0).await;
+                    }
+                    self.stats
+                        .evicts
+                        .fetch_add(evicted_count, Ordering::Relaxed);
+                }
                 Message::Ack(protocol::Ack)
             }
             Err(e) => protocol_error(e),
@@ -1247,6 +1369,7 @@ pub(crate) fn protocol_error(e: ProtocolError) -> Message {
     let code = match e {
         ProtocolError::Unsupported(_) => RpcErrorCode::Unsupported,
         ProtocolError::TensorParse(_)
+        | ProtocolError::InvalidActivation(_)
         | ProtocolError::UnsupportedDtype(_)
         | ProtocolError::InvalidLayerRange { .. } => RpcErrorCode::BadRequest,
         _ => RpcErrorCode::Internal,

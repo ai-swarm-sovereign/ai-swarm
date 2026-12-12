@@ -596,6 +596,11 @@ pub struct CliArgs {
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub allow_remote_credential_reveal: bool,
 
+    /// Require Bearer authentication + rate limiting on `GET /.well-known/agent.json`
+    /// (also enforced automatically under `--air-gapped` or `HARMONY_REQUIRE_AUTH_AGENT_CARD=1`).
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub require_auth_agent_card: bool,
+
     /// Print the active Dashboard API token from `<data-dir>/node-profile.json` (generating one if absent) and exit.
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub print_token: bool,

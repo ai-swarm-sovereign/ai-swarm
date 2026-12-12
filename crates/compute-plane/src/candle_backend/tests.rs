@@ -1035,3 +1035,72 @@ fn weight_map_traversal_and_external_symlinks_are_rejected_before_mmap() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn context_window_overflow_returns_invalid_activation_and_lru_byte_budget_bounds_kv_memory() {
+    let mut cfg = tiny();
+    cfg.max_positions = 64;
+    let mut engine = CandleSliceBackend::from_tiny_config(cfg.clone(), 41)
+        .unwrap()
+        .with_max_context_len(16)
+        .with_kv_quant_mode(protocol::KvQuantMode::Fp16);
+    engine.load_layer_slice(0, 4).await.unwrap();
+
+    // 1. sequence_offset + seq_len > max_context_len returns ProtocolError::InvalidActivation
+    engine
+        .forward_activations(ids(&[1, 2, 3, 4], 0), SessionId(1))
+        .await
+        .unwrap();
+    let err = engine
+        .forward_activations(ids(&[5; 13], 4), SessionId(1))
+        .await
+        .expect_err("4 + 13 = 17 > max_context_len 16 must fail");
+    assert!(
+        matches!(err, protocol::ProtocolError::InvalidActivation(_)),
+        "expected InvalidActivation, got {err:?}"
+    );
+    // Failed call must leave cached tokens untouched.
+    assert_eq!(engine.cached_tokens(SessionId(1)), 4);
+
+    // 2. Byte-budget LRU eviction bounds resident KV memory across sessions
+    // Tiny config has n_kv_heads * head_dim = 64; 4 layers * 2 (K+V) * 64 * 4 bytes = 2048 bytes/token.
+    // 4 tokens per session = 8192 bytes/session.
+    // Set budget to 16384 bytes -> holds at most 2 sessions of 4 tokens.
+    let mut bounded = CandleSliceBackend::from_tiny_config(cfg, 41)
+        .unwrap()
+        .with_kv_quant_mode(protocol::KvQuantMode::Fp16)
+        .with_max_kv_cache_bytes(16_384);
+    bounded.load_layer_slice(0, 4).await.unwrap();
+
+    bounded
+        .forward_activations(ids(&[1, 2, 3, 4], 0), SessionId(10))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    bounded
+        .forward_activations(ids(&[1, 2, 3, 4], 0), SessionId(11))
+        .await
+        .unwrap();
+    assert!(bounded.resident_kv_bytes() <= 16_384);
+    assert_eq!(bounded.cached_tokens(SessionId(10)), 4);
+    assert_eq!(bounded.cached_tokens(SessionId(11)), 4);
+
+    // Insert SessionId(12) -> oldest LRU SessionId(10) is evicted to stay <= 16384 bytes.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    bounded
+        .forward_activations(ids(&[1, 2, 3, 4], 0), SessionId(12))
+        .await
+        .unwrap();
+    assert!(
+        bounded.resident_kv_bytes() <= 16_384,
+        "resident KV {} exceeded budget 16384",
+        bounded.resident_kv_bytes()
+    );
+    assert_eq!(
+        bounded.cached_tokens(SessionId(10)),
+        0,
+        "oldest LRU SessionId(10) should be evicted"
+    );
+    assert_eq!(bounded.cached_tokens(SessionId(11)), 4);
+    assert_eq!(bounded.cached_tokens(SessionId(12)), 4);
+}
