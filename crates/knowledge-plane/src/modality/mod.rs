@@ -3,6 +3,7 @@
 
 pub mod media;
 pub mod pdf;
+mod pdf_safety;
 pub mod text_code;
 
 use crate::{chunk_text, KnowledgeError, Result};

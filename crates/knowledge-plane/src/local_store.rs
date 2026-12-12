@@ -24,6 +24,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
+pub use crate::knowledge_fs::{
+    collect_indexable_files, is_excluded_secret_or_hidden_name, read_contained_knowledge_file,
+    DEFAULT_MAX_INDEXABLE_FILES, DEFAULT_MAX_WALK_DEPTH, MAX_INDEXABLE_FILE_BYTES,
+};
+
 /// Most chunks any single query may return.
 pub const MAX_TOP_K: u32 = 32;
 /// Below this many chunks an exact scan is cheaper than pruning.

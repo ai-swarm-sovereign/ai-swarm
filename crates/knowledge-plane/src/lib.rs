@@ -16,6 +16,7 @@ pub mod dedup;
 pub mod embedding;
 pub mod enrich;
 pub mod hrw;
+pub mod knowledge_fs;
 pub mod local_store;
 pub mod lsh;
 pub mod modality;
@@ -41,6 +42,10 @@ pub use embedding::{
 };
 pub use enrich::{ChunkEnricher, ContextualChunkEnricher, StructuralChunkEnricher};
 pub use hrw::{hrw_select_owners, hrw_weight};
+pub use knowledge_fs::{
+    collect_indexable_files, is_excluded_secret_or_hidden_name, read_contained_knowledge_file,
+    DEFAULT_MAX_INDEXABLE_FILES, DEFAULT_MAX_WALK_DEPTH, MAX_INDEXABLE_FILE_BYTES,
+};
 pub use local_store::{
     ingest_document, ingest_document_with_enricher, ingest_prepared_chunks,
     is_broad_overview_query, DeleteDocumentOutcome, LocalVectorStore, StageOneCommitOutcome,

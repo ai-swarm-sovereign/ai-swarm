@@ -2,53 +2,22 @@
 //! CMap decoding, with a content-stream-only fallback for minimal trailer-less
 //! synthetic test PDFs.
 
+use super::pdf_safety::{
+    find_bytes, inflate_zlib_capped_with_limit, lopdf_stream_filter, preflight_pdf_streams,
+    rfind_bytes, validate_and_decompress_lopdf_streams, InflateOutcome,
+};
+pub use super::pdf_safety::{MAX_PDF_EXTRACTED_BYTES, MAX_PDF_INPUT_BYTES, MAX_PDF_OBJECTS};
 use super::{DocumentModality, ExtractedDocument, ExtractedSection, ModalityExtractor};
 use crate::{KnowledgeError, Result};
 use async_trait::async_trait;
-use flate2::read::ZlibDecoder;
 use lopdf::content::Content;
 use lopdf::{Document, Object};
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::Path;
-
-const MAX_PDF_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Pure-Rust extractor for `.pdf` documents.
 #[derive(Debug, Default)]
 pub struct PureRustPdfExtractor;
-
-fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
-    if needle.is_empty() || start + needle.len() > haystack.len() {
-        return None;
-    }
-    haystack[start..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|rel| start + rel)
-}
-
-fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).rposition(|w| w == needle)
-}
-
-fn inflate_zlib_capped(data: &[u8]) -> Result<Vec<u8>> {
-    let decoder = ZlibDecoder::new(data);
-    let mut limited = decoder.take((MAX_PDF_DECOMPRESSED_BYTES + 1) as u64);
-    let mut out = Vec::new();
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| KnowledgeError::StoreError(format!("PDF /FlateDecode error: {e}")))?;
-    if out.len() > MAX_PDF_DECOMPRESSED_BYTES {
-        return Err(KnowledgeError::StoreError(format!(
-            "PDF decompressed stream exceeds {MAX_PDF_DECOMPRESSED_BYTES} bytes"
-        )));
-    }
-    Ok(out)
-}
 
 fn decode_pdf_literal(bytes: &[u8], mut i: usize) -> (String, usize) {
     let mut out = String::new();
@@ -260,7 +229,11 @@ fn decode_lopdf_string_obj(obj: &Object) -> Option<String> {
     }
 }
 
-fn extract_page_via_content_ops(doc: &Document, page_id: lopdf::ObjectId) -> String {
+fn extract_page_via_content_ops(
+    doc: &Document,
+    page_id: lopdf::ObjectId,
+    remaining_budget: &mut usize,
+) -> Result<String> {
     let mut raw_content = Vec::new();
     for content_id in doc.get_page_contents(page_id) {
         let Ok(obj) = doc.get_object(content_id) else {
@@ -269,17 +242,18 @@ fn extract_page_via_content_ops(doc: &Document, page_id: lopdf::ObjectId) -> Str
         let Ok(stream) = obj.as_stream() else {
             continue;
         };
-        let decoded = stream
-            .decompressed_content()
-            .unwrap_or_else(|_| stream.content.clone());
-        if decoded.len() > MAX_PDF_DECOMPRESSED_BYTES {
-            continue;
+        let decoded = stream.content.as_slice();
+        if decoded.len() > *remaining_budget {
+            return Err(KnowledgeError::StoreError(format!(
+                "PDF extracted page stream exceeds {MAX_PDF_EXTRACTED_BYTES} bytes"
+            )));
         }
-        raw_content.extend_from_slice(&decoded);
+        *remaining_budget = remaining_budget.saturating_sub(decoded.len());
+        raw_content.extend_from_slice(decoded);
         raw_content.push(b'\n');
     }
     if raw_content.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     if let Ok(parsed) = Content::decode(&raw_content) {
         let mut out = String::new();
@@ -336,19 +310,35 @@ fn extract_page_via_content_ops(doc: &Document, page_id: lopdf::ObjectId) -> Str
         }
         let cleaned = normalize_pdf_lines(&out);
         if !cleaned.is_empty() {
-            return cleaned;
+            return Ok(cleaned);
         }
     }
-    extract_text_operators(&raw_content)
+    Ok(extract_text_operators(&raw_content))
 }
 
-fn parse_with_lopdf(raw_bytes: &[u8]) -> Option<Vec<ExtractedSection>> {
-    let doc = Document::load_mem(raw_bytes).ok()?;
+fn parse_with_lopdf(raw_bytes: &[u8]) -> Result<Option<Vec<ExtractedSection>>> {
+    let reader = lopdf::Reader {
+        buffer: raw_bytes,
+        document: Document::new(),
+    };
+    let mut doc = match reader.read(Some(lopdf_stream_filter)) {
+        Ok(d) => d,
+        Err(_) => return Ok(None),
+    };
+    if doc.objects.len() > MAX_PDF_OBJECTS {
+        return Err(KnowledgeError::StoreError(format!(
+            "PDF object count {} exceeds limit of {MAX_PDF_OBJECTS}",
+            doc.objects.len()
+        )));
+    }
+    let mut remaining_budget = validate_and_decompress_lopdf_streams(&mut doc)?;
+
     let pages = doc.get_pages();
     if pages.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mut sections = Vec::new();
+    let mut cumulative_text_bytes = 0usize;
     for (page_no, page_id) in pages {
         let mut page_text = doc
             .extract_text(&[page_no])
@@ -356,7 +346,13 @@ fn parse_with_lopdf(raw_bytes: &[u8]) -> Option<Vec<ExtractedSection>> {
             .map(|t| normalize_pdf_lines(&t))
             .unwrap_or_default();
         if page_text.is_empty() {
-            page_text = extract_page_via_content_ops(&doc, page_id);
+            page_text = extract_page_via_content_ops(&doc, page_id, &mut remaining_budget)?;
+        }
+        cumulative_text_bytes = cumulative_text_bytes.saturating_add(page_text.len());
+        if cumulative_text_bytes > MAX_PDF_EXTRACTED_BYTES {
+            return Err(KnowledgeError::StoreError(format!(
+                "PDF extracted text exceeds {MAX_PDF_EXTRACTED_BYTES} bytes"
+            )));
         }
         if !page_text.is_empty() {
             sections.push(ExtractedSection {
@@ -365,7 +361,7 @@ fn parse_with_lopdf(raw_bytes: &[u8]) -> Option<Vec<ExtractedSection>> {
             });
         }
     }
-    (!sections.is_empty()).then_some(sections)
+    Ok((!sections.is_empty()).then_some(sections))
 }
 
 fn is_non_content_stream_dict(dict_window: &[u8]) -> bool {
@@ -374,6 +370,8 @@ fn is_non_content_stream_dict(dict_window: &[u8]) -> bool {
         b"/Subtype/Type1",
         b"/Subtype /CIDFont",
         b"/Subtype/CIDFont",
+        b"/Subtype /Image",
+        b"/Subtype/Image",
         b"/FontFile",
         b"/Type /Metadata",
         b"/Type/Metadata",
@@ -393,12 +391,32 @@ fn is_cmap_stream_body(stream_bytes: &[u8]) -> bool {
         || find_bytes(stream_bytes, b"/CIDInit", 0).is_some()
 }
 
-fn parse_synthetic_content_streams(raw_bytes: &[u8]) -> Vec<ExtractedSection> {
+fn parse_synthetic_content_streams(raw_bytes: &[u8]) -> Result<Vec<ExtractedSection>> {
     let mut sections = Vec::new();
     let mut pos = 0usize;
     let mut page_num = 1usize;
+    let mut stream_count = 0usize;
+    let mut remaining_budget = MAX_PDF_EXTRACTED_BYTES;
+    let mut cumulative_text_bytes = 0usize;
 
     while let Some(stream_kw) = find_bytes(raw_bytes, b"stream", pos) {
+        let prev_ok = stream_kw == 0
+            || matches!(
+                raw_bytes[stream_kw - 1],
+                b' ' | b'\n' | b'\r' | b'\t' | b'>'
+            );
+        let next_ok = matches!(raw_bytes.get(stream_kw + 6), Some(b'\n' | b'\r'));
+        if !prev_ok || !next_ok {
+            pos = stream_kw + b"stream".len();
+            continue;
+        }
+        stream_count += 1;
+        if stream_count > MAX_PDF_OBJECTS {
+            return Err(KnowledgeError::StoreError(format!(
+                "PDF stream count exceeds limit of {MAX_PDF_OBJECTS}"
+            )));
+        }
+
         let dict_start = stream_kw.saturating_sub(512);
         let dict_window = &raw_bytes[dict_start..stream_kw];
         let dict_slice =
@@ -428,20 +446,40 @@ fn parse_synthetic_content_streams(raw_bytes: &[u8]) -> Vec<ExtractedSection> {
 
         let slice = &raw_bytes[data_start..data_end];
         let decoded_bytes = if is_flate {
-            match inflate_zlib_capped(slice) {
-                Ok(v) => v,
-                Err(_) => {
+            match inflate_zlib_capped_with_limit(slice, remaining_budget) {
+                InflateOutcome::Ok(v) => {
+                    remaining_budget = remaining_budget.saturating_sub(v.len());
+                    v
+                }
+                InflateOutcome::BudgetExceeded => {
+                    return Err(KnowledgeError::StoreError(format!(
+                        "PDF decompressed streams exceed {MAX_PDF_EXTRACTED_BYTES} bytes"
+                    )));
+                }
+                InflateOutcome::InvalidStream => {
                     pos = endstream_kw + b"endstream".len();
                     continue;
                 }
             }
         } else {
+            if slice.len() > remaining_budget {
+                return Err(KnowledgeError::StoreError(format!(
+                    "PDF extracted streams exceed {MAX_PDF_EXTRACTED_BYTES} bytes"
+                )));
+            }
+            remaining_budget = remaining_budget.saturating_sub(slice.len());
             slice.to_vec()
         };
 
         if !is_cmap_stream_body(&decoded_bytes) {
             let page_text = extract_text_operators(&decoded_bytes);
             if !page_text.is_empty() {
+                cumulative_text_bytes = cumulative_text_bytes.saturating_add(page_text.len());
+                if cumulative_text_bytes > MAX_PDF_EXTRACTED_BYTES {
+                    return Err(KnowledgeError::StoreError(format!(
+                        "PDF extracted text exceeds {MAX_PDF_EXTRACTED_BYTES} bytes"
+                    )));
+                }
                 sections.push(ExtractedSection {
                     heading: format!("Page {page_num}"),
                     body: page_text,
@@ -451,16 +489,25 @@ fn parse_synthetic_content_streams(raw_bytes: &[u8]) -> Vec<ExtractedSection> {
         }
         pos = endstream_kw + b"endstream".len();
     }
-    sections
+    Ok(sections)
 }
 
 fn parse_pdf_bytes(raw_bytes: &[u8]) -> Result<ExtractedDocument> {
+    if raw_bytes.len() > MAX_PDF_INPUT_BYTES {
+        return Err(KnowledgeError::StoreError(format!(
+            "PDF input size {} exceeds limit of {MAX_PDF_INPUT_BYTES} bytes",
+            raw_bytes.len()
+        )));
+    }
     if !raw_bytes.starts_with(b"%PDF-") {
         return Err(KnowledgeError::StoreError("invalid PDF header".into()));
     }
+    preflight_pdf_streams(raw_bytes)?;
 
-    let sections =
-        parse_with_lopdf(raw_bytes).unwrap_or_else(|| parse_synthetic_content_streams(raw_bytes));
+    let sections = match parse_with_lopdf(raw_bytes)? {
+        Some(s) => s,
+        None => parse_synthetic_content_streams(raw_bytes)?,
+    };
 
     if sections.is_empty() {
         return Err(KnowledgeError::StoreError(
@@ -502,6 +549,12 @@ impl ModalityExtractor for PureRustPdfExtractor {
         _mime_type: Option<&str>,
         raw_bytes: &[u8],
     ) -> Result<ExtractedDocument> {
+        if raw_bytes.len() > MAX_PDF_INPUT_BYTES {
+            return Err(KnowledgeError::StoreError(format!(
+                "PDF input size {} exceeds limit of {MAX_PDF_INPUT_BYTES} bytes",
+                raw_bytes.len()
+            )));
+        }
         let owned = raw_bytes.to_vec();
         tokio::task::spawn_blocking(move || parse_pdf_bytes(&owned))
             .await

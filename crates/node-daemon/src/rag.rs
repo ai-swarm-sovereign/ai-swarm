@@ -17,11 +17,12 @@ use async_trait::async_trait;
 use compute_plane::{probe_runtime, RuntimeKind, SwarmTokenizer};
 use control_plane::{ControlPlaneNetwork, TransportError};
 use knowledge_plane::{
-    chunk_extracted_document, chunk_text, fnv1a64, ingest_document_with_enricher,
-    ingest_prepared_chunks, is_knowledge_file, merge_top_k, normalize_document_text,
-    route_rag_silos, swarm_hasher, ChunkEnricher, DeleteDocumentOutcome, DeterministicHashEmbedder,
-    EmbeddingApi, EmbeddingProvider, FederatedRetriever, HttpEmbeddingProvider, LocalVectorStore,
-    ModalityRegistry, RetrievedChunk, StageOneCommitOutcome, DEFAULT_CHUNK_CHARS,
+    chunk_extracted_document, chunk_text, collect_indexable_files, fnv1a64,
+    ingest_document_with_enricher, ingest_prepared_chunks, merge_top_k, normalize_document_text,
+    read_contained_knowledge_file, route_rag_silos, swarm_hasher, ChunkEnricher,
+    DeleteDocumentOutcome, DeterministicHashEmbedder, EmbeddingApi, EmbeddingProvider,
+    FederatedRetriever, HttpEmbeddingProvider, LocalVectorStore, ModalityRegistry, RetrievedChunk,
+    StageOneCommitOutcome, DEFAULT_CHUNK_CHARS,
 };
 use protocol::{
     Message, PublishCentroids, RagDocumentMetadata, RagQueryRequest, ScoredChunk, SessionId,
@@ -393,47 +394,17 @@ pub struct IngestReport {
     pub chunks: usize,
 }
 
-/// Find ingestible files under `dir`: not hidden, not symlinks, bounded size,
-/// bounded depth. Returns `(relative path with '/', absolute path)`, sorted.
+/// Find ingestible files under `dir`: not hidden/secret, not symlinks,
+/// canonically contained under `dir`, bounded size, bounded depth.
+/// Returns `(relative path with '/', canonical path)`, sorted.
 async fn collect_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let mut found = Vec::new();
-    let mut pending = vec![(dir.to_path_buf(), 0usize)];
-    while let Some((current, depth)) = pending.pop() {
-        let mut entries = tokio::fs::read_dir(&current)
-            .await
-            .with_context(|| format!("reading directory {}", current.display()))?;
-        while let Some(entry) = entries.next_entry().await? {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with('.') {
-                continue;
-            }
-            let kind = entry.file_type().await?;
-            let path = entry.path();
-            // `file_type` does not follow links, so symlinks are skipped here:
-            // a link must not pull in files from outside the directory.
-            if kind.is_dir() && depth < MAX_WALK_DEPTH {
-                pending.push((path, depth + 1));
-            } else if kind.is_file() && is_knowledge_file(&path) {
-                if entry.metadata().await?.len() > MAX_FILE_BYTES {
-                    warn!(file = %path.display(), "skipping file larger than {MAX_FILE_BYTES} bytes");
-                    continue;
-                }
-                if found.len() >= MAX_FILES {
-                    warn!("stopping at {MAX_FILES} knowledge files");
-                    found.sort();
-                    return Ok(found);
-                }
-                let rel = path
-                    .strip_prefix(dir)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                found.push((rel, path));
-            }
-        }
-    }
-    found.sort();
-    Ok(found)
+    let dir_owned = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        collect_indexable_files(&dir_owned, MAX_WALK_DEPTH, MAX_FILES, MAX_FILE_BYTES)
+    })
+    .await
+    .context("knowledge directory scan task failed")?
+    .map_err(Into::into)
 }
 
 pub(crate) async fn load_or_create_store(
@@ -499,9 +470,14 @@ pub async fn ingest_directory_with_enricher(
     let modality_registry = ModalityRegistry::with_defaults(None);
 
     for (source, path) in &files {
-        let bytes = tokio::fs::read(path)
-            .await
-            .with_context(|| format!("reading {}", path.display()))?;
+        let root_owned = dir.to_path_buf();
+        let path_owned = path.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            read_contained_knowledge_file(&root_owned, &path_owned, MAX_FILE_BYTES)
+        })
+        .await
+        .context("knowledge file read task failed")?
+        .with_context(|| format!("reading {}", path.display()))?;
         let hash = fnv1a64(&bytes);
         if store.source_hash(source) == Some(hash) {
             report.files_unchanged += 1;

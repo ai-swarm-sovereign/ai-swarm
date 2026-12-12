@@ -529,3 +529,73 @@ fn test_search_hybrid_zero_bm25_and_summary_prompts_return_ascending_chunks_from
         assert!(scoped[2].source_id.ends_with("#2"), "{scoped:?}");
     }
 }
+
+#[cfg(unix)]
+fn try_symlink_file(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn try_symlink_file(target: &Path, link: &Path) -> bool {
+    std::os::windows::fs::symlink_file(target, link).is_ok()
+}
+
+#[cfg(unix)]
+fn try_symlink_dir(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn try_symlink_dir(target: &Path, link: &Path) -> bool {
+    std::os::windows::fs::symlink_dir(target, link).is_ok()
+}
+
+#[test]
+fn collect_indexable_files_enforces_containment_skips_symlinks_secrets_and_oversized() {
+    let root = std::env::temp_dir().join(format!("harmony-kfs-sec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let kb_dir = root.join("kb");
+    let outside_dir = root.join("outside");
+    std::fs::create_dir_all(kb_dir.join("nested")).unwrap();
+    std::fs::create_dir_all(kb_dir.join(".hidden")).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    // Valid files.
+    std::fs::write(kb_dir.join("guide.md"), b"Swarm guide").unwrap();
+    std::fs::write(kb_dir.join("nested/notes.txt"), b"Nested notes").unwrap();
+
+    // Dotfiles, secret extensions, SSH key names, and oversized file.
+    std::fs::write(kb_dir.join(".env"), b"SECRET=1").unwrap();
+    std::fs::write(kb_dir.join(".hidden/ignored.md"), b"Hidden").unwrap();
+    std::fs::write(kb_dir.join("prod.env"), b"SECRET=2").unwrap();
+    std::fs::write(kb_dir.join("tls.key"), b"PRIVATE KEY").unwrap();
+    std::fs::write(kb_dir.join("cert.pem"), b"CERT").unwrap();
+    std::fs::write(kb_dir.join("id_rsa"), b"SSH KEY").unwrap();
+    std::fs::write(kb_dir.join("id_ed25519"), b"SSH KEY").unwrap();
+    std::fs::write(kb_dir.join("id_ed25519.txt"), b"SSH KEY").unwrap();
+    std::fs::write(kb_dir.join("oversized.md"), vec![b'x'; 2048]).unwrap();
+
+    // External secret + symlink tests (when OS allows symlinks).
+    let outside_secret = outside_dir.join("secret.md");
+    std::fs::write(&outside_secret, b"Top secret outside root").unwrap();
+    let _ = try_symlink_file(&outside_secret, &kb_dir.join("escape.md"));
+    let _ = try_symlink_dir(&outside_dir, &kb_dir.join("escape_dir"));
+
+    let files = collect_indexable_files(&kb_dir, 8, 1000, 1024).unwrap();
+    let rels: Vec<&str> = files.iter().map(|(r, _)| r.as_str()).collect();
+    assert_eq!(rels, vec!["guide.md", "nested/notes.txt"]);
+
+    // Direct containment guard rejects external files and oversized files on all platforms.
+    let err = read_contained_knowledge_file(&kb_dir, &outside_secret, 1024)
+        .expect_err("reading outside root must fail");
+    assert!(err.to_string().contains("escapes root"), "{err}");
+
+    let err_oversized = read_contained_knowledge_file(&kb_dir, &kb_dir.join("oversized.md"), 1024)
+        .expect_err("reading oversized file must fail");
+    assert!(
+        err_oversized.to_string().contains("exceeds"),
+        "{err_oversized}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

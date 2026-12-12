@@ -9,8 +9,9 @@ use control_plane::{
     async_trait, AdmissionConfig, ControlPlaneNetwork, LayerPlan, NetworkConfig, RequestHandler,
 };
 use knowledge_plane::{
-    fnv1a64, ingest_document, is_knowledge_file, DeterministicHashEmbedder, EmbeddingProvider,
-    KnowledgeError, LocalVectorStore, DEFAULT_CHUNK_CHARS,
+    collect_indexable_files, fnv1a64, ingest_document, read_contained_knowledge_file,
+    DeterministicHashEmbedder, EmbeddingProvider, KnowledgeError, LocalVectorStore,
+    DEFAULT_CHUNK_CHARS,
 };
 use protocol::{
     ExecutionMode, LayerRange, Message, NodeRole, PeerCapability, PeerId, PublishCentroids,
@@ -175,39 +176,18 @@ impl RequestHandler for ContributorRequestHandler {
 async fn collect_markdown_and_text_files(
     dir: &Path,
 ) -> Result<Vec<(String, PathBuf)>, SwarmNodeError> {
-    let mut found = Vec::new();
-    let mut pending = vec![(dir.to_path_buf(), 0usize)];
-    while let Some((current, depth)) = pending.pop() {
-        let mut entries = tokio::fs::read_dir(&current).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with('.') {
-                continue;
-            }
-            let file_type = entry.file_type().await?;
-            let path = entry.path();
-            if file_type.is_dir() && depth < MAX_WALK_DEPTH {
-                pending.push((path, depth + 1));
-            } else if file_type.is_file() && is_knowledge_file(&path) {
-                if entry.metadata().await?.len() > MAX_KNOWLEDGE_FILE_BYTES {
-                    warn!(file = %path.display(), "skipping oversized knowledge file");
-                    continue;
-                }
-                if found.len() >= MAX_FILES {
-                    found.sort();
-                    return Ok(found);
-                }
-                let rel = path
-                    .strip_prefix(dir)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                found.push((rel, path));
-            }
-        }
-    }
-    found.sort();
-    Ok(found)
+    let dir_owned = dir.to_path_buf();
+    let files = tokio::task::spawn_blocking(move || {
+        collect_indexable_files(
+            &dir_owned,
+            MAX_WALK_DEPTH,
+            MAX_FILES,
+            MAX_KNOWLEDGE_FILE_BYTES,
+        )
+    })
+    .await
+    .map_err(|e| SwarmNodeError::TaskJoin(e.to_string()))??;
+    Ok(files)
 }
 
 async fn build_store_snapshot(
@@ -250,7 +230,13 @@ async fn build_store_snapshot(
         let files = collect_markdown_and_text_files(dir).await?;
         for (source, path) in &files {
             valid_sources.insert(source.clone());
-            let bytes = tokio::fs::read(path).await?;
+            let root_owned = dir.to_path_buf();
+            let path_owned = path.clone();
+            let bytes = tokio::task::spawn_blocking(move || {
+                read_contained_knowledge_file(&root_owned, &path_owned, MAX_KNOWLEDGE_FILE_BYTES)
+            })
+            .await
+            .map_err(|e| SwarmNodeError::TaskJoin(e.to_string()))??;
             let hash = fnv1a64(&bytes);
             if store.source_hash(source) == Some(hash) {
                 continue;
