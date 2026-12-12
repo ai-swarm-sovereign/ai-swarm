@@ -285,4 +285,121 @@ describe("Unified Auth Token Storage, Header Injection & Chat Inline Token Banne
     expect(banner.hidden).toBe(false);
     expect((document.getElementById("chat-token-error") as HTMLElement).hidden).toBe(false);
   });
+
+  it("enforces strict blocking modal gate on / when auth is required until /v1/swarm/status returns 200 OK", async () => {
+    const validToken = "tok_chat_strict_gate_999";
+    let rejectWithStatus = 401;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (headers.Authorization !== `Bearer ${validToken}`) {
+        return new Response(
+          JSON.stringify({ error: { message: "Unauthorized" } }),
+          { status: rejectWithStatus, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/v1/swarm/status?format=json") {
+        return new Response(
+          JSON.stringify({ known_peers: 1, total_layers: 28, api_auth_enabled: true }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "/v1/models") {
+        return new Response(JSON.stringify({ object: "list", data: [{ id: "qwen2.5-7b" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "/v1/rag/documents") {
+        return new Response(JSON.stringify({ documents: [], total_documents: 0 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    mountChatHtmlDom();
+    vi.resetModules();
+    await import("../src/chat/app.js");
+
+    const overlay = document.getElementById("chat-auth-overlay") as HTMLElement;
+    const banner = document.getElementById("chat-auth-banner") as HTMLElement;
+    const shell = document.querySelector(".shell") as HTMLElement;
+    const input = document.getElementById("chat-token-input") as HTMLInputElement;
+    const dismissBtn = document.getElementById("chat-token-dismiss") as HTMLButtonElement;
+    const errorEl = document.getElementById("chat-token-error") as HTMLElement;
+    const openBtn = document.getElementById("chat-token-btn") as HTMLButtonElement;
+
+    await vi.waitFor(() => {
+      expect(banner.hidden).toBe(false);
+    });
+    expect(overlay.hidden).toBe(false);
+    expect(document.body.classList.contains("auth-locked")).toBe(true);
+    expect(shell.hasAttribute("inert")).toBe(true);
+    expect(dismissBtn.hidden).toBe(true);
+    expect(dismissBtn.disabled).toBe(true);
+
+    // Backdrop click, Escape, and Cancel click must NOT dismiss while unauthenticated
+    overlay.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(banner.hidden).toBe(false);
+    expect(overlay.hidden).toBe(false);
+    expect(document.activeElement).toBe(input);
+    expect(banner.classList.contains("auth-attention")).toBe(true);
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(banner.hidden).toBe(false);
+
+    dismissBtn.click();
+    expect(banner.hidden).toBe(false);
+
+    // 403 invalid token keeps modal open, does NOT persist token, focuses & selects input
+    rejectWithStatus = 403;
+    input.value = "wrong-chat-token";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(errorEl.hidden).toBe(false);
+      expect(errorEl.textContent).toBe(CHAT_INVALID_TOKEN_MESSAGE);
+    });
+    expect(banner.hidden).toBe(false);
+    expect(getAuthToken()).toBe("");
+    expect(document.activeElement).toBe(input);
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe("wrong-chat-token".length);
+
+    // Valid token -> verifies /v1/swarm/status?format=json -> 200 OK -> persists & hydrates chat
+    input.value = validToken;
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(banner.hidden).toBe(true);
+      expect(overlay.hidden).toBe(true);
+      expect(document.getElementById("model")?.textContent).toBe("model: qwen2.5-7b");
+    });
+    expect(getAuthToken()).toBe(validToken);
+    expect(document.body.classList.contains("auth-locked")).toBe(false);
+    expect(shell.hasAttribute("inert")).toBe(false);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/v1/swarm/status?format=json",
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Authorization: `Bearer ${validToken}`,
+        }),
+      }),
+    );
+
+    // Manually opening while authenticated shows Cancel and allows dismissal
+    openBtn.click();
+    expect(banner.hidden).toBe(false);
+    expect(dismissBtn.hidden).toBe(false);
+    expect(dismissBtn.disabled).toBe(false);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(banner.hidden).toBe(true);
+
+    openBtn.click();
+    expect(banner.hidden).toBe(false);
+    dismissBtn.click();
+    expect(banner.hidden).toBe(true);
+  });
 });

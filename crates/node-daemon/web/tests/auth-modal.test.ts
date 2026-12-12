@@ -15,6 +15,13 @@ function mountDashboardAuthModalDom(): void {
   document.body.appendChild(overlay);
 }
 
+function mountFullDashboardDom(): void {
+  const html = readFileSync(resolve(process.cwd(), "dashboard/index.html"), "utf8");
+  const parsed = new DOMParser().parseFromString(html, "text/html");
+  document.body.className = parsed.body.className;
+  document.body.innerHTML = parsed.body.innerHTML;
+}
+
 describe("AuthModalController & Dashboard Login Modal", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -130,5 +137,108 @@ describe("AuthModalController & Dashboard Login Modal", () => {
         }),
       }),
     );
+  });
+
+  it("blocks backdrop click, Escape, and Cancel while unauthenticated, keeps page inert, rejects 401/403 without persisting, and unlocks on 200 OK via Enter", async () => {
+    mountFullDashboardDom();
+    let statusToReturn = 403;
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (headers.Authorization === "Bearer good-secret-token") {
+        return new Response(JSON.stringify({ known_peers: 1, api_auth_enabled: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ error: { message: "Forbidden" } }),
+        { status: statusToReturn, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const onAuthenticated = vi.fn();
+    const controller = new AuthModalController({ onAuthenticated });
+    controller.requireAuth();
+
+    const overlay = document.getElementById("auth-overlay") as HTMLElement;
+    const card = overlay.querySelector(".modal-card") as HTMLElement;
+    const shell = document.querySelector(".dashboard-shell") as HTMLElement;
+    const input = document.getElementById("token-input") as HTMLInputElement;
+    const cancelBtn = document.getElementById("token-cancel") as HTMLButtonElement;
+    const errorEl = document.getElementById("token-error") as HTMLElement;
+
+    expect(controller.isOpen()).toBe(true);
+    expect(controller.isBlocking()).toBe(true);
+    expect(cancelBtn.hidden).toBe(true);
+    expect(cancelBtn.disabled).toBe(true);
+    expect(document.body.classList.contains("auth-locked")).toBe(true);
+    expect(shell.hasAttribute("inert")).toBe(true);
+
+    // Backdrop click must NOT dismiss; focuses input & triggers attention shake
+    overlay.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(controller.isOpen()).toBe(true);
+    expect(document.activeElement).toBe(input);
+    expect(card.classList.contains("auth-attention")).toBe(true);
+
+    // Escape on document and input must NOT dismiss
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(controller.isOpen()).toBe(true);
+
+    // Cancel / hide() must NOT dismiss while unauthenticated
+    cancelBtn.click();
+    controller.hide();
+    expect(controller.isOpen()).toBe(true);
+
+    // 403 / 401 keeps modal open, does NOT persist bad token, focuses & selects input
+    input.value = "bad-token-403";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(errorEl.hidden).toBe(false);
+      expect(errorEl.textContent).toBe(INVALID_TOKEN_MESSAGE);
+    });
+    expect(controller.isOpen()).toBe(true);
+    expect(getAuthToken()).toBe("");
+    expect(document.activeElement).toBe(input);
+    expect(input.selectionStart).toBe(0);
+    expect(input.selectionEnd).toBe("bad-token-403".length);
+
+    statusToReturn = 401;
+    input.value = "bad-token-401";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(errorEl.hidden).toBe(false);
+    });
+    expect(getAuthToken()).toBe("");
+
+    // Valid token via Enter -> 200 OK -> persists, unlocks inert, closes modal
+    input.value = "good-secret-token";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(controller.isOpen()).toBe(false);
+    });
+    expect(getAuthToken()).toBe("good-secret-token");
+    expect(document.body.classList.contains("auth-locked")).toBe(false);
+    expect(shell.hasAttribute("inert")).toBe(false);
+    expect(onAuthenticated).toHaveBeenCalledTimes(1);
+
+    // Manually opening while already authenticated shows Cancel and allows Escape / backdrop / Cancel dismissal
+    controller.openManual();
+    expect(controller.isOpen()).toBe(true);
+    expect(controller.isBlocking()).toBe(false);
+    expect(cancelBtn.hidden).toBe(false);
+    expect(cancelBtn.disabled).toBe(false);
+
+    overlay.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(controller.isOpen()).toBe(false);
+
+    controller.openManual();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(controller.isOpen()).toBe(false);
+
+    controller.openManual();
+    cancelBtn.click();
+    expect(controller.isOpen()).toBe(false);
   });
 });

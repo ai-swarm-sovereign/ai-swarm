@@ -215,6 +215,26 @@ main {
   font: inherit;
 }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.modal-actions [hidden] { display: none; }
+
+@keyframes authShake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-6px); }
+  40% { transform: translateX(6px); }
+  60% { transform: translateX(-4px); }
+  80% { transform: translateX(4px); }
+}
+
+.modal-card.auth-attention {
+  border-color: var(--warn);
+  animation: authShake 260ms ease-in-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modal-card.auth-attention {
+    animation: none;
+  }
+}
 
 .messages {
   flex: 1 1 0%;

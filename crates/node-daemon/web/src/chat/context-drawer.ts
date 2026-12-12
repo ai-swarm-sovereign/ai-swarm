@@ -134,7 +134,7 @@ export class ContextDrawerController {
       this.options.onDocumentsChanged();
       this.options.onLayoutChange();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         this.options.onUnauthorized?.(err.message);
       }
       // Keep last known pills when gateway is unreachable
@@ -171,7 +171,7 @@ export class ContextDrawerController {
       }
       await this.refreshDocuments(false);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         this.options.onUnauthorized?.(err.message);
       }
       const msg = err instanceof Error ? err.message : String(err);
@@ -224,6 +224,7 @@ export class ContextDrawerController {
 
     // Properly closed paste handler so pill/modal listeners bind synchronously in constructor.
     window.addEventListener("paste", (e) => {
+      if (document.body.classList.contains("auth-locked")) return;
       const files = e.clipboardData?.files;
       if (!files?.length) return;
       e.preventDefault();
@@ -258,7 +259,7 @@ export class ContextDrawerController {
             this.options.onDocumentDeleted?.(id);
             await this.refreshDocuments(false);
           } catch (err) {
-            if (err instanceof ApiError && err.status === 401) {
+            if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
               this.options.onUnauthorized?.(err.message);
             }
             // Retain state on transient error
@@ -316,7 +317,7 @@ export class ContextDrawerController {
           }
           await this.refreshDocuments(false);
         } catch (err) {
-          if (err instanceof ApiError && err.status === 401) {
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
             this.options.onUnauthorized?.(err.message);
           }
           const msg = err instanceof Error ? err.message : String(err);

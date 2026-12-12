@@ -158,7 +158,7 @@
       </div>
       <div id="token-error" class="token-error mono" role="alert" hidden></div>
       <div class="modal-actions">
-        <button class="btn" id="token-cancel" type="button">Cancel</button>
+        <button class="btn" id="token-cancel" type="button" hidden disabled>Cancel</button>
         <button class="btn" id="token-save" type="button">Save Token</button>
       </div>
     </div>
@@ -240,6 +240,10 @@
           <div class="mono" id="wizard-status">Ready</div>
         </div>
         <div class="wizard-header-actions">
+          <div class="mode-switch" role="group" aria-label="Target Shell">
+            <button type="button" class="mode-btn active" id="wizard-os-posix" data-shell="posix">Linux / macOS</button>
+            <button type="button" class="mode-btn" id="wizard-os-windows" data-shell="windows">Windows (PowerShell)</button>
+          </div>
           <div class="mode-switch">
             <button type="button" class="mode-btn active" id="wizard-mode-simple">Simple</button>
             <button type="button" class="mode-btn" id="wizard-mode-detailed">Detailed</button>
@@ -306,6 +310,7 @@
         <div id="wizard-models-table" class="wizard-table-wrap"></div>
         <div class="wizard-subpanel">
           <div id="wizard-cmd-tabs" class="cmd-tabs"></div>
+          <div id="wizard-secret-hint" class="mono" hidden></div>
           <pre id="wizard-cmd-preview" class="wizard-code"></pre>
           <div id="wizard-endpoints-list" class="endpoint-pills"></div>
         </div>

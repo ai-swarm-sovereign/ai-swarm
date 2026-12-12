@@ -108,6 +108,23 @@
   function apiGetStatus() {
     return fetchJson("/v1/swarm/status?format=json");
   }
+  async function apiVerifyTokenWithStatus(token) {
+    const trimmed = token.trim();
+    const res = await fetch("/v1/swarm/status?format=json", {
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${trimmed}`
+      }
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new ApiError(
+        errBody.error?.message ?? `/v1/swarm/status?format=json failed (${res.status})`,
+        res.status
+      );
+    }
+    return await res.json();
+  }
   function apiGetMetrics() {
     return fetchText("/metrics?format=prom", "text/plain");
   }
@@ -208,9 +225,9 @@
         this.onStatusChange(true, "");
       } catch (err) {
         this.failureCount += 1;
-        if (err instanceof ApiError && err.status === 401) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           this.onUnauthorized?.();
-          this.onStatusChange(false, "401");
+          this.onStatusChange(false, String(err.status));
         } else {
           this.onStatusChange(false, `retry #${this.failureCount}`);
         }
@@ -234,6 +251,7 @@
   var INVALID_TOKEN_MESSAGE = "Authentication failed: token does not match the gateway's active API token printed in your terminal.";
   var AuthModalController = class {
     overlayEl;
+    cardEl;
     inputEl;
     toggleVisBtn;
     copyBtn;
@@ -244,26 +262,60 @@
     onAuthenticated;
     onAuthStatusChange;
     verifying = false;
+    authRequired = true;
+    isAuthenticated = false;
+    manualOpen = false;
+    attentionTimer = null;
     constructor(options = {}) {
       this.overlayEl = mustGetElementById("auth-overlay");
+      this.cardEl = this.overlayEl.querySelector(".modal-card");
       this.inputEl = mustGetElementById("token-input");
       this.toggleVisBtn = mustGetElementById("token-toggle-vis");
       this.copyBtn = mustGetElementById("token-copy");
       this.errorEl = mustGetElementById("token-error");
       this.saveBtn = mustGetElementById("token-save");
       this.cancelBtn = mustGetElementById("token-cancel");
-      this.verifyStatus = options.verifyStatus ?? (() => apiGetStatus());
+      this.verifyStatus = options.verifyStatus ?? ((token) => apiVerifyTokenWithStatus(token));
       this.onAuthenticated = options.onAuthenticated;
       this.onAuthStatusChange = options.onAuthStatusChange;
+      this.syncDismissControls();
       this.bindEvents();
     }
     isOpen() {
       return this.overlayEl.classList.contains("show");
     }
+    isBlocking() {
+      return this.authRequired && !this.isAuthenticated;
+    }
+    isManualOpen() {
+      return this.manualOpen;
+    }
+    setAuthState(authRequired, isAuthenticated) {
+      this.authRequired = authRequired;
+      this.isAuthenticated = isAuthenticated;
+      if (this.isOpen()) {
+        this.syncDismissControls();
+        this.syncPageInert(this.isBlocking());
+      } else {
+        this.syncPageInert(false);
+      }
+    }
+    requireAuth() {
+      this.authRequired = true;
+      this.isAuthenticated = false;
+      this.manualOpen = false;
+      this.show();
+    }
+    openManual() {
+      this.manualOpen = true;
+      this.show();
+    }
     show() {
       const wasOpen = this.isOpen();
       this.overlayEl.classList.add("show");
       this.overlayEl.setAttribute("aria-hidden", "false");
+      this.syncDismissControls();
+      this.syncPageInert(this.isBlocking());
       if (!wasOpen) {
         this.inputEl.type = "password";
         this.syncToggleButton();
@@ -272,9 +324,16 @@
         this.inputEl.focus();
       }
     }
-    hide() {
+    hide(force = false) {
+      if (!force && this.isOpen() && this.isBlocking()) {
+        this.triggerAttention();
+        return;
+      }
       this.overlayEl.classList.remove("show");
       this.overlayEl.setAttribute("aria-hidden", "true");
+      this.manualOpen = false;
+      this.syncPageInert(false);
+      this.clearAttention();
       this.inputEl.type = "password";
       this.syncToggleButton();
       this.clearError();
@@ -307,36 +366,86 @@
       const candidate = this.inputEl.value.trim();
       if (!candidate) {
         this.showError("Please enter the API token printed in your terminal.");
-        this.inputEl.focus();
+        this.focusAndSelectInput();
         return false;
       }
       this.verifying = true;
       this.saveBtn.disabled = true;
       this.saveBtn.textContent = "Verifying...";
       this.clearError();
-      setAuthToken(candidate);
       try {
-        await this.verifyStatus();
+        const status = await this.verifyStatus(candidate);
+        setAuthToken(candidate);
+        this.isAuthenticated = true;
+        if (status && typeof status === "object" && "api_auth_enabled" in status) {
+          this.authRequired = Boolean(status.api_auth_enabled);
+        }
         this.clearError();
-        this.hide();
+        this.hide(true);
         this.onAuthStatusChange?.(true, "");
         this.onAuthenticated?.();
         return true;
       } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           this.showError(INVALID_TOKEN_MESSAGE);
-          this.onAuthStatusChange?.(false, "401");
+          this.onAuthStatusChange?.(false, String(err.status));
         } else {
           const msg = err instanceof Error ? err.message : String(err);
           this.showError(`Failed to verify token: ${msg}`);
         }
-        this.inputEl.focus();
+        this.focusAndSelectInput();
         return false;
       } finally {
         this.verifying = false;
         this.saveBtn.disabled = false;
         this.saveBtn.textContent = "Save Token";
       }
+    }
+    focusAndSelectInput() {
+      this.inputEl.focus();
+      if (typeof this.inputEl.select === "function") {
+        this.inputEl.select();
+      }
+    }
+    syncDismissControls() {
+      const blocking = this.isBlocking();
+      this.cancelBtn.hidden = blocking;
+      this.cancelBtn.disabled = blocking;
+    }
+    syncPageInert(locked) {
+      document.body.classList.toggle("auth-locked", locked);
+      for (const child of Array.from(document.body.children)) {
+        if (child === this.overlayEl || child.tagName === "SCRIPT") continue;
+        if (locked) {
+          child.setAttribute("inert", "");
+          if ("inert" in child) {
+            child.inert = true;
+          }
+        } else {
+          child.removeAttribute("inert");
+          if ("inert" in child) {
+            child.inert = false;
+          }
+        }
+      }
+    }
+    clearAttention() {
+      if (this.attentionTimer !== null) {
+        clearTimeout(this.attentionTimer);
+        this.attentionTimer = null;
+      }
+      this.cardEl?.classList.remove("auth-attention");
+    }
+    triggerAttention() {
+      this.inputEl.focus();
+      if (!this.cardEl) return;
+      this.clearAttention();
+      void this.cardEl.offsetWidth;
+      this.cardEl.classList.add("auth-attention");
+      this.attentionTimer = setTimeout(() => {
+        this.cardEl?.classList.remove("auth-attention");
+        this.attentionTimer = null;
+      }, 300);
     }
     showError(message) {
       this.errorEl.textContent = message;
@@ -356,14 +465,39 @@
       this.saveBtn.addEventListener("click", () => {
         void this.saveToken();
       });
-      this.cancelBtn.addEventListener("click", () => this.hide());
+      this.cancelBtn.addEventListener("click", () => {
+        if (this.isBlocking()) {
+          this.triggerAttention();
+          return;
+        }
+        this.hide();
+      });
       this.toggleVisBtn.addEventListener("click", () => this.toggleVisibility());
       this.copyBtn.addEventListener("click", () => {
         void this.copyToken();
       });
       this.overlayEl.addEventListener("click", (e) => {
-        if (e.target === this.overlayEl) this.hide();
+        if (e.target !== this.overlayEl) return;
+        if (this.isBlocking()) {
+          this.triggerAttention();
+        } else {
+          this.hide();
+        }
       });
+      document.addEventListener(
+        "keydown",
+        (e) => {
+          if (e.key !== "Escape" || !this.overlayEl.isConnected || !this.isOpen()) return;
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          if (this.isBlocking()) {
+            this.triggerAttention();
+          } else {
+            this.hide();
+          }
+        },
+        true
+      );
       this.inputEl.addEventListener("input", () => {
         if (!this.errorEl.hidden) this.clearError();
       });
@@ -1426,6 +1560,49 @@
 
   // src/dashboard/setup-wizard.ts
   var WIZARD_DISMISSED_KEY = "harmony.wizard.dismissed";
+  function detectDefaultShellTarget() {
+    if (typeof navigator === "undefined") return "posix";
+    const ua = navigator.userAgent ?? "";
+    const platform = navigator.platform ?? "";
+    if (/windows/i.test(ua) || /^win/i.test(platform)) {
+      return "windows";
+    }
+    return "posix";
+  }
+  function formatCommandForShell(rawCommand, shell) {
+    const trimmed = rawCommand.trim();
+    if (!trimmed) return "";
+    let threads = null;
+    let rest = trimmed;
+    const posixThreadMatch = rest.match(/^RAYON_NUM_THREADS=(\S+)\s+([\s\S]+)$/);
+    const psThreadMatch = rest.match(/^\$env:RAYON_NUM_THREADS\s*=\s*"([^"]+)"\s*;\s*([\s\S]+)$/);
+    if (posixThreadMatch?.[1] && posixThreadMatch[2]) {
+      threads = posixThreadMatch[1];
+      rest = posixThreadMatch[2].trim();
+    } else if (psThreadMatch?.[1] && psThreadMatch[2]) {
+      threads = psThreadMatch[1];
+      rest = psThreadMatch[2].trim();
+    }
+    rest = rest.replace(/^(?:\.\\target\\release\\|\.\/target\/release\/)?harmony(?:\.exe)?\b/, "").trim();
+    if (shell === "windows") {
+      const exe = rest ? `harmony.exe ${rest}` : "harmony.exe";
+      return threads ? `$env:RAYON_NUM_THREADS="${threads}"; ${exe}` : exe;
+    }
+    const bin = rest ? `harmony ${rest}` : "harmony";
+    return threads ? `RAYON_NUM_THREADS=${threads} ${bin}` : bin;
+  }
+  function buildClusterSecretHint(shell) {
+    if (shell === "windows") {
+      return {
+        label: "Non-loopback (0.0.0.0) admission requires the same --cluster-secret on all nodes:",
+        snippet: "$env:CLUSTER_SECRET = (openssl rand -hex 32)"
+      };
+    }
+    return {
+      label: "Non-loopback (0.0.0.0) admission requires the same --cluster-secret on all nodes:",
+      snippet: "export CLUSTER_SECRET=$(openssl rand -hex 32)"
+    };
+  }
   function resolvePhysicalCores(host) {
     const logical = Math.max(1, Math.floor(host.logical_cores || 1));
     const physical = Math.floor(host.physical_cores || 0);
@@ -1452,6 +1629,8 @@
     overlayEl;
     openBtn;
     closeBtn;
+    osPosixBtn;
+    osWindowsBtn;
     modeSimpleBtn;
     modeDetailedBtn;
     simpleViewEl;
@@ -1468,12 +1647,14 @@
     ragTokensEl;
     layersInputEl;
     cmdTabsEl;
+    secretHintEl;
     cmdPreviewEl;
     endpointsListEl;
     applySimpleBtn;
     applyDetailedBtn;
     rec = null;
     viewMode = "simple";
+    shellTarget = detectDefaultShellTarget();
     workload = "all-rounder";
     preset = "balanced";
     selectedModelId = "";
@@ -1482,6 +1663,8 @@
       this.overlayEl = mustGetElementById("setup-wizard-overlay");
       this.openBtn = mustGetElementById("open-setup-wizard");
       this.closeBtn = mustGetElementById("wizard-close");
+      this.osPosixBtn = document.getElementById("wizard-os-posix");
+      this.osWindowsBtn = document.getElementById("wizard-os-windows");
       this.modeSimpleBtn = mustGetElementById("wizard-mode-simple");
       this.modeDetailedBtn = mustGetElementById("wizard-mode-detailed");
       this.simpleViewEl = mustGetElementById("wizard-simple-view");
@@ -1498,10 +1681,12 @@
       this.ragTokensEl = mustGetElementById("wizard-rag-tokens");
       this.layersInputEl = mustGetElementById("wizard-layers-input");
       this.cmdTabsEl = mustGetElementById("wizard-cmd-tabs");
+      this.secretHintEl = document.getElementById("wizard-secret-hint");
       this.cmdPreviewEl = mustGetElementById("wizard-cmd-preview");
       this.endpointsListEl = mustGetElementById("wizard-endpoints-list");
       this.applySimpleBtn = mustGetElementById("wizard-apply-simple");
       this.applyDetailedBtn = mustGetElementById("wizard-apply-detailed");
+      this.syncShellButtons();
       this.bindEvents();
     }
     hasLoaded() {
@@ -1553,6 +1738,18 @@
       this.modeSimpleBtn.classList.toggle("active", isSimple);
       this.modeDetailedBtn.classList.toggle("active", !isSimple);
     }
+    setShellTarget(target) {
+      this.shellTarget = target;
+      this.syncShellButtons();
+      if (this.rec) {
+        this.renderSimpleCommandsOutput(this.rec);
+        this.renderCommandsAndEndpoints(this.rec);
+      }
+    }
+    syncShellButtons() {
+      this.osPosixBtn?.classList.toggle("active", this.shellTarget === "posix");
+      this.osWindowsBtn?.classList.toggle("active", this.shellTarget === "windows");
+    }
     bindEvents() {
       this.openBtn.addEventListener("click", () => {
         this.open();
@@ -1561,11 +1758,13 @@
         }
       });
       this.closeBtn.addEventListener("click", () => this.close(true));
+      this.osPosixBtn?.addEventListener("click", () => this.setShellTarget("posix"));
+      this.osWindowsBtn?.addEventListener("click", () => this.setShellTarget("windows"));
       this.overlayEl.addEventListener("click", (e) => {
         if (e.target === this.overlayEl) this.close(true);
       });
       document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape" && this.overlayEl.isConnected && this.overlayEl.classList.contains("show")) {
+        if (e.key === "Escape" && this.overlayEl.isConnected && this.overlayEl.classList.contains("show") && !document.body.classList.contains("auth-locked")) {
           e.preventDefault();
           this.close(true);
         }
@@ -1578,7 +1777,7 @@
           if (!w) return;
           this.workload = w;
           this.syncWorkloadActive();
-          void this.refreshRecommendation();
+          void this.refreshRecommendation(true);
         });
       }
       for (const btn of this.overlayEl.querySelectorAll("[data-preset]")) {
@@ -1587,7 +1786,7 @@
           if (!p) return;
           this.preset = p;
           this.syncPresetActive();
-          void this.refreshRecommendation();
+          void this.refreshRecommendation(true);
         });
       }
       this.ramSliderEl.addEventListener("input", () => {
@@ -1605,11 +1804,11 @@
         void this.saveProfile(true);
       });
     }
-    async refreshRecommendation() {
+    async refreshRecommendation(preferWorkloadTop = false) {
       this.statusEl.textContent = "Scanning cluster & ranking models...";
       try {
         const rec = await apiGetRecommendation({ workload: this.workload, preset: this.preset });
-        this.applyRecommendation(rec);
+        this.applyRecommendation(rec, preferWorkloadTop);
         this.statusEl.textContent = rec.is_configured ? "Active profile loaded" : "Ready";
       } catch (err) {
         this.statusEl.textContent = err instanceof Error ? err.message : "Failed to fetch recommendation";
@@ -1655,11 +1854,12 @@
         this.statusEl.textContent = err instanceof Error ? err.message : "Failed to save profile";
       }
     }
-    applyRecommendation(rec) {
+    applyRecommendation(rec, preferWorkloadTop = false) {
       this.rec = rec;
       this.workload = rec.workload;
       this.preset = rec.preset;
-      const preferredId = rec.active_profile?.selected_model_id;
+      const matchesSavedWorkload = !preferWorkloadTop && rec.active_profile?.workload === rec.workload;
+      const preferredId = matchesSavedWorkload ? rec.active_profile?.selected_model_id : void 0;
       const matchedPreferred = preferredId ? rec.recommended_models.find((m) => m.model_id === preferredId)?.model_id : void 0;
       const firstFitting = rec.recommended_models.find((m) => m.fits_cluster)?.model_id;
       this.selectedModelId = matchedPreferred ?? firstFitting ?? rec.recommended_models[0]?.model_id ?? "";
@@ -1671,9 +1871,7 @@
       this.renderHardwareTable(rec);
       this.renderModelsTable(rec);
       this.renderCommandsAndEndpoints(rec);
-      if (this.viewMode === "simple" && rec.is_configured) {
-        this.renderSimpleCommandsOutput(rec);
-      }
+      this.renderSimpleCommandsOutput(rec);
     }
     selectedModel() {
       if (!this.rec) return void 0;
@@ -1722,8 +1920,28 @@
     }
     renderSimpleCommandsOutput(rec) {
       const model = this.selectedModel() ?? rec.recommended_models[0];
-      if (!model) return;
-      const cmdHtml = model.node_commands.map(
+      if (!model) {
+        this.commandsOutputEl.hidden = true;
+        return;
+      }
+      const formattedPrimary = model.node_commands.map((cmd) => ({
+        ...cmd,
+        command: formatCommandForShell(cmd.command, this.shellTarget)
+      }));
+      const formattedReplicas = (model.replica_node_commands ?? []).map((cmd) => ({
+        ...cmd,
+        command: formatCommandForShell(cmd.command, this.shellTarget)
+      }));
+      const needsSecretHint = [...formattedPrimary, ...formattedReplicas].some(
+        (c) => c.command.includes("--cluster-secret") || c.command.includes("0.0.0.0:")
+      );
+      const secretHint = needsSecretHint ? buildClusterSecretHint(this.shellTarget) : null;
+      const secretHintHtml = secretHint ? `<div class="wizard-cmd-card">
+          <div class="mono">${escapeHtml2(secretHint.label)}</div>
+          <pre>${escapeHtml2(secretHint.snippet)}</pre>
+        </div>` : "";
+      const headingLabel = rec.is_configured && rec.active_profile?.selected_model_id === model.model_id ? "Active Model" : "Recommended Model Preview";
+      const cmdHtml = formattedPrimary.map(
         (cmd, idx) => `
           <div class="wizard-cmd-card">
             <div class="mono">${escapeHtml2(cmd.label)}</div>
@@ -1732,10 +1950,9 @@
           </div>
         `
       ).join("");
-      const replicaCmds = model.replica_node_commands ?? [];
-      const replicaHtml = replicaCmds.length ? `<details class="wizard-replica-commands">
-          <summary class="mono">Optional: Multi-Worker / HA Replica Commands (${replicaCmds.length})</summary>
-          ${replicaCmds.map(
+      const replicaHtml = formattedReplicas.length ? `<details class="wizard-replica-commands">
+          <summary class="mono">Optional: Multi-Worker / HA Replica Commands (${formattedReplicas.length})</summary>
+          ${formattedReplicas.map(
         (cmd, idx) => `
                 <div class="wizard-cmd-card">
                   <div class="mono">${escapeHtml2(cmd.label)}</div>
@@ -1747,7 +1964,8 @@
         </details>` : "";
       const eps = rec.endpoints;
       this.commandsOutputEl.innerHTML = `
-      <div class="mono">Active Model: <strong>${escapeHtml2(model.repo_id)}</strong></div>
+      <div class="mono">${headingLabel}: <strong>${escapeHtml2(model.repo_id)}</strong></div>
+      ${secretHintHtml}
       ${cmdHtml}
       ${replicaHtml}
       <div class="endpoint-pills">
@@ -1761,14 +1979,14 @@
       for (const btn of this.commandsOutputEl.querySelectorAll("[data-copy-cmd]")) {
         btn.addEventListener("click", () => {
           const idx = Number(btn.dataset.copyCmd ?? 0);
-          const target = model.node_commands[idx];
+          const target = formattedPrimary[idx];
           if (target) copyText(target.command, this.statusEl, target.label);
         });
       }
       for (const btn of this.commandsOutputEl.querySelectorAll("[data-copy-replica]")) {
         btn.addEventListener("click", () => {
           const idx = Number(btn.dataset.copyReplica ?? 0);
-          const target = replicaCmds[idx];
+          const target = formattedReplicas[idx];
           if (target) copyText(target.command, this.statusEl, target.label);
         });
       }
@@ -1842,6 +2060,7 @@
           this.selectedModelId = radio.value;
           this.activeCmdIndex = 0;
           this.renderCommandsAndEndpoints(rec);
+          this.renderSimpleCommandsOutput(rec);
         });
       }
     }
@@ -1853,12 +2072,26 @@
           ...cmd,
           label: `HA Replica: ${cmd.label}`
         }))
-      ];
+      ].map((cmd) => ({
+        ...cmd,
+        command: formatCommandForShell(cmd.command, this.shellTarget)
+      }));
       if (this.activeCmdIndex >= commands.length) this.activeCmdIndex = 0;
       this.cmdTabsEl.innerHTML = commands.map(
         (cmd, idx) => `<button type="button" class="mode-btn ${idx === this.activeCmdIndex ? "active" : ""}" data-cmd-index="${idx}">${escapeHtml2(cmd.label)}</button>`
       ).join("");
-      this.cmdPreviewEl.textContent = commands[this.activeCmdIndex]?.command ?? "";
+      const activeCommand = commands[this.activeCmdIndex]?.command ?? "";
+      this.cmdPreviewEl.textContent = activeCommand;
+      if (this.secretHintEl) {
+        if (activeCommand.includes("--cluster-secret") || activeCommand.includes("0.0.0.0:")) {
+          const hint = buildClusterSecretHint(this.shellTarget);
+          this.secretHintEl.textContent = `${hint.label} ${hint.snippet}`;
+          this.secretHintEl.hidden = false;
+        } else {
+          this.secretHintEl.textContent = "";
+          this.secretHintEl.hidden = true;
+        }
+      }
       for (const btn of this.cmdTabsEl.querySelectorAll("[data-cmd-index]")) {
         btn.addEventListener("click", () => {
           this.activeCmdIndex = Number(btn.dataset.cmdIndex ?? 0);
@@ -1955,8 +2188,9 @@
   });
   async function pollOnce() {
     const [status, metricsText] = await Promise.all([apiGetStatus(), apiGetMetrics()]);
-    if (authModal.isOpen()) {
-      authModal.hide();
+    authModal.setAuthState(Boolean(status.api_auth_enabled), true);
+    if (authModal.isOpen() && !authModal.isManualOpen()) {
+      authModal.hide(true);
     }
     credentialsController.updateFromStatus(status);
     const metrics = parsePrometheus(metricsText);
@@ -2009,7 +2243,7 @@
   var poller = new ExponentialBackoffPoller(
     pollOnce,
     setConnectionStatus,
-    () => authModal.show(),
+    () => authModal.requireAuth(),
     Number(refreshRateEl.value || 1500)
   );
   toggleRefreshEl.addEventListener("click", () => {
@@ -2022,10 +2256,11 @@
     }
   });
   refreshRateEl.addEventListener("change", () => poller.setIntervalMs(Number(refreshRateEl.value || 1500)));
-  mustGetElementById("set-token").addEventListener("click", () => authModal.show());
+  mustGetElementById("set-token").addEventListener("click", () => authModal.openManual());
   mustGetElementById("clear-token").addEventListener("click", () => {
     setAuthToken("");
-    authModal.hide();
+    authModal.setAuthState(true, false);
+    authModal.hide(true);
     void poller.runOnce();
   });
   poller.start();

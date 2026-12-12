@@ -10,6 +10,58 @@ import type {
 
 const WIZARD_DISMISSED_KEY = "harmony.wizard.dismissed";
 
+export type ShellTarget = "posix" | "windows";
+
+export function detectDefaultShellTarget(): ShellTarget {
+  if (typeof navigator === "undefined") return "posix";
+  const ua = navigator.userAgent ?? "";
+  const platform = navigator.platform ?? "";
+  if (/windows/i.test(ua) || /^win/i.test(platform)) {
+    return "windows";
+  }
+  return "posix";
+}
+
+export function formatCommandForShell(rawCommand: string, shell: ShellTarget): string {
+  const trimmed = rawCommand.trim();
+  if (!trimmed) return "";
+
+  let threads: string | null = null;
+  let rest = trimmed;
+
+  const posixThreadMatch = rest.match(/^RAYON_NUM_THREADS=(\S+)\s+([\s\S]+)$/);
+  const psThreadMatch = rest.match(/^\$env:RAYON_NUM_THREADS\s*=\s*"([^"]+)"\s*;\s*([\s\S]+)$/);
+  if (posixThreadMatch?.[1] && posixThreadMatch[2]) {
+    threads = posixThreadMatch[1];
+    rest = posixThreadMatch[2].trim();
+  } else if (psThreadMatch?.[1] && psThreadMatch[2]) {
+    threads = psThreadMatch[1];
+    rest = psThreadMatch[2].trim();
+  }
+
+  rest = rest.replace(/^(?:\.\\target\\release\\|\.\/target\/release\/)?harmony(?:\.exe)?\b/, "").trim();
+
+  if (shell === "windows") {
+    const exe = rest ? `harmony.exe ${rest}` : "harmony.exe";
+    return threads ? `$env:RAYON_NUM_THREADS="${threads}"; ${exe}` : exe;
+  }
+  const bin = rest ? `harmony ${rest}` : "harmony";
+  return threads ? `RAYON_NUM_THREADS=${threads} ${bin}` : bin;
+}
+
+export function buildClusterSecretHint(shell: ShellTarget): { label: string; snippet: string } {
+  if (shell === "windows") {
+    return {
+      label: "Non-loopback (0.0.0.0) admission requires the same --cluster-secret on all nodes:",
+      snippet: "$env:CLUSTER_SECRET = (openssl rand -hex 32)",
+    };
+  }
+  return {
+    label: "Non-loopback (0.0.0.0) admission requires the same --cluster-secret on all nodes:",
+    snippet: "export CLUSTER_SECRET=$(openssl rand -hex 32)",
+  };
+}
+
 export function resolvePhysicalCores(host: {
   physical_cores?: number;
   logical_cores?: number;
@@ -50,6 +102,8 @@ export class SetupWizardController {
   private readonly overlayEl: HTMLElement;
   private readonly openBtn: HTMLElement;
   private readonly closeBtn: HTMLElement;
+  private readonly osPosixBtn: HTMLButtonElement | null;
+  private readonly osWindowsBtn: HTMLButtonElement | null;
   private readonly modeSimpleBtn: HTMLButtonElement;
   private readonly modeDetailedBtn: HTMLButtonElement;
   private readonly simpleViewEl: HTMLElement;
@@ -66,6 +120,7 @@ export class SetupWizardController {
   private readonly ragTokensEl: HTMLInputElement;
   private readonly layersInputEl: HTMLInputElement;
   private readonly cmdTabsEl: HTMLElement;
+  private readonly secretHintEl: HTMLElement | null;
   private readonly cmdPreviewEl: HTMLElement;
   private readonly endpointsListEl: HTMLElement;
   private readonly applySimpleBtn: HTMLButtonElement;
@@ -73,6 +128,7 @@ export class SetupWizardController {
 
   private rec: SetupRecommendation | null = null;
   private viewMode: WizardViewMode = "simple";
+  private shellTarget: ShellTarget = detectDefaultShellTarget();
   private workload: WorkloadKind = "all-rounder";
   private preset: ResourcePreset = "balanced";
   private selectedModelId = "";
@@ -82,6 +138,8 @@ export class SetupWizardController {
     this.overlayEl = mustGetElementById("setup-wizard-overlay");
     this.openBtn = mustGetElementById("open-setup-wizard");
     this.closeBtn = mustGetElementById("wizard-close");
+    this.osPosixBtn = document.getElementById("wizard-os-posix") as HTMLButtonElement | null;
+    this.osWindowsBtn = document.getElementById("wizard-os-windows") as HTMLButtonElement | null;
     this.modeSimpleBtn = mustGetElementById<HTMLButtonElement>("wizard-mode-simple");
     this.modeDetailedBtn = mustGetElementById<HTMLButtonElement>("wizard-mode-detailed");
     this.simpleViewEl = mustGetElementById("wizard-simple-view");
@@ -98,10 +156,12 @@ export class SetupWizardController {
     this.ragTokensEl = mustGetElementById<HTMLInputElement>("wizard-rag-tokens");
     this.layersInputEl = mustGetElementById<HTMLInputElement>("wizard-layers-input");
     this.cmdTabsEl = mustGetElementById("wizard-cmd-tabs");
+    this.secretHintEl = document.getElementById("wizard-secret-hint");
     this.cmdPreviewEl = mustGetElementById("wizard-cmd-preview");
     this.endpointsListEl = mustGetElementById("wizard-endpoints-list");
     this.applySimpleBtn = mustGetElementById<HTMLButtonElement>("wizard-apply-simple");
     this.applyDetailedBtn = mustGetElementById<HTMLButtonElement>("wizard-apply-detailed");
+    this.syncShellButtons();
     this.bindEvents();
   }
 
@@ -161,6 +221,20 @@ export class SetupWizardController {
     this.modeDetailedBtn.classList.toggle("active", !isSimple);
   }
 
+  private setShellTarget(target: ShellTarget): void {
+    this.shellTarget = target;
+    this.syncShellButtons();
+    if (this.rec) {
+      this.renderSimpleCommandsOutput(this.rec);
+      this.renderCommandsAndEndpoints(this.rec);
+    }
+  }
+
+  private syncShellButtons(): void {
+    this.osPosixBtn?.classList.toggle("active", this.shellTarget === "posix");
+    this.osWindowsBtn?.classList.toggle("active", this.shellTarget === "windows");
+  }
+
   private bindEvents(): void {
     this.openBtn.addEventListener("click", () => {
       this.open();
@@ -169,11 +243,18 @@ export class SetupWizardController {
       }
     });
     this.closeBtn.addEventListener("click", () => this.close(true));
+    this.osPosixBtn?.addEventListener("click", () => this.setShellTarget("posix"));
+    this.osWindowsBtn?.addEventListener("click", () => this.setShellTarget("windows"));
     this.overlayEl.addEventListener("click", (e) => {
       if (e.target === this.overlayEl) this.close(true);
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && this.overlayEl.isConnected && this.overlayEl.classList.contains("show")) {
+      if (
+        e.key === "Escape" &&
+        this.overlayEl.isConnected &&
+        this.overlayEl.classList.contains("show") &&
+        !document.body.classList.contains("auth-locked")
+      ) {
         e.preventDefault();
         this.close(true);
       }
@@ -187,7 +268,7 @@ export class SetupWizardController {
         if (!w) return;
         this.workload = w;
         this.syncWorkloadActive();
-        void this.refreshRecommendation();
+        void this.refreshRecommendation(true);
       });
     }
 
@@ -197,7 +278,7 @@ export class SetupWizardController {
         if (!p) return;
         this.preset = p;
         this.syncPresetActive();
-        void this.refreshRecommendation();
+        void this.refreshRecommendation(true);
       });
     }
 
@@ -218,11 +299,11 @@ export class SetupWizardController {
     });
   }
 
-  private async refreshRecommendation(): Promise<void> {
+  private async refreshRecommendation(preferWorkloadTop = false): Promise<void> {
     this.statusEl.textContent = "Scanning cluster & ranking models...";
     try {
       const rec = await apiGetRecommendation({ workload: this.workload, preset: this.preset });
-      this.applyRecommendation(rec);
+      this.applyRecommendation(rec, preferWorkloadTop);
       this.statusEl.textContent = rec.is_configured ? "Active profile loaded" : "Ready";
     } catch (err) {
       this.statusEl.textContent = err instanceof Error ? err.message : "Failed to fetch recommendation";
@@ -274,11 +355,13 @@ export class SetupWizardController {
     }
   }
 
-  private applyRecommendation(rec: SetupRecommendation): void {
+  private applyRecommendation(rec: SetupRecommendation, preferWorkloadTop = false): void {
     this.rec = rec;
     this.workload = rec.workload;
     this.preset = rec.preset;
-    const preferredId = rec.active_profile?.selected_model_id;
+    const matchesSavedWorkload =
+      !preferWorkloadTop && rec.active_profile?.workload === rec.workload;
+    const preferredId = matchesSavedWorkload ? rec.active_profile?.selected_model_id : undefined;
     const matchedPreferred = preferredId
       ? rec.recommended_models.find((m) => m.model_id === preferredId)?.model_id
       : undefined;
@@ -293,9 +376,7 @@ export class SetupWizardController {
     this.renderHardwareTable(rec);
     this.renderModelsTable(rec);
     this.renderCommandsAndEndpoints(rec);
-    if (this.viewMode === "simple" && rec.is_configured) {
-      this.renderSimpleCommandsOutput(rec);
-    }
+    this.renderSimpleCommandsOutput(rec);
   }
 
   private selectedModel(): ModelRecommendation | undefined {
@@ -357,8 +438,33 @@ export class SetupWizardController {
 
   private renderSimpleCommandsOutput(rec: SetupRecommendation): void {
     const model = this.selectedModel() ?? rec.recommended_models[0];
-    if (!model) return;
-    const cmdHtml = model.node_commands
+    if (!model) {
+      this.commandsOutputEl.hidden = true;
+      return;
+    }
+    const formattedPrimary = model.node_commands.map((cmd) => ({
+      ...cmd,
+      command: formatCommandForShell(cmd.command, this.shellTarget),
+    }));
+    const formattedReplicas = (model.replica_node_commands ?? []).map((cmd) => ({
+      ...cmd,
+      command: formatCommandForShell(cmd.command, this.shellTarget),
+    }));
+    const needsSecretHint = [...formattedPrimary, ...formattedReplicas].some(
+      (c) => c.command.includes("--cluster-secret") || c.command.includes("0.0.0.0:"),
+    );
+    const secretHint = needsSecretHint ? buildClusterSecretHint(this.shellTarget) : null;
+    const secretHintHtml = secretHint
+      ? `<div class="wizard-cmd-card">
+          <div class="mono">${escapeHtml(secretHint.label)}</div>
+          <pre>${escapeHtml(secretHint.snippet)}</pre>
+        </div>`
+      : "";
+    const headingLabel =
+      rec.is_configured && rec.active_profile?.selected_model_id === model.model_id
+        ? "Active Model"
+        : "Recommended Model Preview";
+    const cmdHtml = formattedPrimary
       .map(
         (cmd, idx) => `
           <div class="wizard-cmd-card">
@@ -369,11 +475,10 @@ export class SetupWizardController {
         `,
       )
       .join("");
-    const replicaCmds = model.replica_node_commands ?? [];
-    const replicaHtml = replicaCmds.length
+    const replicaHtml = formattedReplicas.length
       ? `<details class="wizard-replica-commands">
-          <summary class="mono">Optional: Multi-Worker / HA Replica Commands (${replicaCmds.length})</summary>
-          ${replicaCmds
+          <summary class="mono">Optional: Multi-Worker / HA Replica Commands (${formattedReplicas.length})</summary>
+          ${formattedReplicas
             .map(
               (cmd, idx) => `
                 <div class="wizard-cmd-card">
@@ -388,7 +493,8 @@ export class SetupWizardController {
       : "";
     const eps = rec.endpoints;
     this.commandsOutputEl.innerHTML = `
-      <div class="mono">Active Model: <strong>${escapeHtml(model.repo_id)}</strong></div>
+      <div class="mono">${headingLabel}: <strong>${escapeHtml(model.repo_id)}</strong></div>
+      ${secretHintHtml}
       ${cmdHtml}
       ${replicaHtml}
       <div class="endpoint-pills">
@@ -402,14 +508,14 @@ export class SetupWizardController {
     for (const btn of this.commandsOutputEl.querySelectorAll<HTMLButtonElement>("[data-copy-cmd]")) {
       btn.addEventListener("click", () => {
         const idx = Number(btn.dataset.copyCmd ?? 0);
-        const target = model.node_commands[idx];
+        const target = formattedPrimary[idx];
         if (target) copyText(target.command, this.statusEl, target.label);
       });
     }
     for (const btn of this.commandsOutputEl.querySelectorAll<HTMLButtonElement>("[data-copy-replica]")) {
       btn.addEventListener("click", () => {
         const idx = Number(btn.dataset.copyReplica ?? 0);
-        const target = replicaCmds[idx];
+        const target = formattedReplicas[idx];
         if (target) copyText(target.command, this.statusEl, target.label);
       });
     }
@@ -502,6 +608,7 @@ export class SetupWizardController {
         this.selectedModelId = radio.value;
         this.activeCmdIndex = 0;
         this.renderCommandsAndEndpoints(rec);
+        this.renderSimpleCommandsOutput(rec);
       });
     }
   }
@@ -514,7 +621,10 @@ export class SetupWizardController {
         ...cmd,
         label: `HA Replica: ${cmd.label}`,
       })),
-    ];
+    ].map((cmd) => ({
+      ...cmd,
+      command: formatCommandForShell(cmd.command, this.shellTarget),
+    }));
     if (this.activeCmdIndex >= commands.length) this.activeCmdIndex = 0;
     this.cmdTabsEl.innerHTML = commands
       .map(
@@ -522,7 +632,18 @@ export class SetupWizardController {
           `<button type="button" class="mode-btn ${idx === this.activeCmdIndex ? "active" : ""}" data-cmd-index="${idx}">${escapeHtml(cmd.label)}</button>`,
       )
       .join("");
-    this.cmdPreviewEl.textContent = commands[this.activeCmdIndex]?.command ?? "";
+    const activeCommand = commands[this.activeCmdIndex]?.command ?? "";
+    this.cmdPreviewEl.textContent = activeCommand;
+    if (this.secretHintEl) {
+      if (activeCommand.includes("--cluster-secret") || activeCommand.includes("0.0.0.0:")) {
+        const hint = buildClusterSecretHint(this.shellTarget);
+        this.secretHintEl.textContent = `${hint.label} ${hint.snippet}`;
+        this.secretHintEl.hidden = false;
+      } else {
+        this.secretHintEl.textContent = "";
+        this.secretHintEl.hidden = true;
+      }
+    }
 
     for (const btn of this.cmdTabsEl.querySelectorAll<HTMLButtonElement>("[data-cmd-index]")) {
       btn.addEventListener("click", () => {

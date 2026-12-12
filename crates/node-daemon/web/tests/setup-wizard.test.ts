@@ -12,6 +12,10 @@ function mountWizardDom(): void {
       <div class="modal-card wizard-card">
         <div class="wizard-header">
           <h2>Swarm Setup &amp; Model Advisor</h2>
+          <div class="mode-switch" role="group" aria-label="Target Shell">
+            <button type="button" class="mode-btn active" id="wizard-os-posix" data-shell="posix">Linux / macOS</button>
+            <button type="button" class="mode-btn" id="wizard-os-windows" data-shell="windows">Windows (PowerShell)</button>
+          </div>
           <div class="mode-switch">
             <button type="button" class="mode-btn active" id="wizard-mode-simple">Simple</button>
             <button type="button" class="mode-btn" id="wizard-mode-detailed">Detailed</button>
@@ -52,6 +56,7 @@ function mountWizardDom(): void {
           <input id="wizard-layers-input" type="text" value="auto" />
           <div id="wizard-models-table" class="wizard-table-wrap"></div>
           <div id="wizard-cmd-tabs" class="cmd-tabs"></div>
+          <div id="wizard-secret-hint" class="mono" hidden></div>
           <pre id="wizard-cmd-preview"></pre>
           <div id="wizard-endpoints-list" class="endpoint-pills"></div>
           <div class="wizard-actions">
@@ -296,7 +301,7 @@ describe("SetupWizardController (Phase 3 Red->Green)", () => {
       ],
     });
 
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
       const url = String(input);
       if (url.includes("workload=security")) {
         return new Response(JSON.stringify(secRec), { status: 200 });
@@ -528,4 +533,134 @@ describe("SetupWizardController (Phase 3 Red->Green)", () => {
       (el) => el.textContent,
     );
     expect(tabs).toContain("HA Replica: Worker 2 (Replica)");
+  });
+
+  it("syncs previewed CLI commands immediately when clicking use-case cards without calling POST /v1/swarm/profile, shows cluster-secret hint for 0.0.0.0, and formats Linux/macOS vs Windows PowerShell", async () => {
+    const codingRec = makeRec({
+      is_configured: true,
+      workload: "coding",
+      active_profile: {
+        schema_version: 1,
+        updated_at_unix_ms: 1730000000000,
+        workload: "coding",
+        preset: "balanced",
+        selected_model_id: "qwen2.5-coder-7b",
+        provider_id: "huggingface",
+        repo_id: "Qwen/Qwen2.5-Coder-7B-Instruct",
+        contribute_ram_gb: 12,
+        contribute_vram_gb: 9,
+        rayon_num_threads: 1,
+        layers: "auto",
+        rag_max_context_tokens: 2560,
+        max_knowledge_gb: 20,
+        trusted_providers: ["huggingface"],
+      },
+      recommended_models: [
+        {
+          ...makeRec().recommended_models[0]!,
+          model_id: "qwen2.5-coder-7b",
+          repo_id: "Qwen/Qwen2.5-Coder-7B-Instruct",
+          node_commands: [
+            {
+              label: "Worker 1 (Seed)",
+              role: "seed",
+              command:
+                "RAYON_NUM_THREADS=1 harmony --listen-addr 0.0.0.0:7777 --cluster-secret <CLUSTER_SECRET> --hf-model Qwen/Qwen2.5-Coder-7B-Instruct --layers auto contribute",
+            },
+            {
+              label: "HTTP Gateway Only",
+              role: "gateway",
+              command:
+                "harmony --listen-addr 0.0.0.0:7779 --bootstrap-peers <WORKER_1_PEER_ID>@127.0.0.1:7777 --cluster-secret <CLUSTER_SECRET> --hf-model Qwen/Qwen2.5-Coder-7B-Instruct serve --http-listen-addr 127.0.0.1:8787",
+            },
+          ],
+          replica_node_commands: [
+            {
+              label: "Worker 1 (Seed)",
+              role: "seed",
+              command:
+                "RAYON_NUM_THREADS=1 harmony --listen-addr 0.0.0.0:7777 --cluster-secret <CLUSTER_SECRET> --hf-model Qwen/Qwen2.5-Coder-7B-Instruct --layers auto contribute",
+            },
+            {
+              label: "Worker 2 (Replica)",
+              role: "worker",
+              command:
+                "RAYON_NUM_THREADS=1 harmony --listen-addr 0.0.0.0:7778 --bootstrap-peers <WORKER_1_PEER_ID>@127.0.0.1:7777 --cluster-secret <CLUSTER_SECRET> --hf-model Qwen/Qwen2.5-Coder-7B-Instruct --layers auto contribute",
+            },
+          ],
+        },
+      ],
+    });
+    const secRec = makeRec({
+      is_configured: true,
+      workload: "security",
+      active_profile: codingRec.active_profile,
+      recommended_models: [
+        {
+          ...makeRec().recommended_models[0]!,
+          model_id: "foundation-sec-8b",
+          display_name: "Foundation-Sec 8B",
+          repo_id: "fdtn-ai/Foundation-Sec-8B-Instruct",
+          node_commands: [
+            {
+              label: "Worker 1 (Seed)",
+              role: "seed",
+              command:
+                "RAYON_NUM_THREADS=1 harmony --listen-addr 0.0.0.0:7777 --cluster-secret <CLUSTER_SECRET> --hf-model fdtn-ai/Foundation-Sec-8B-Instruct --layers auto contribute",
+            },
+          ],
+          replica_node_commands: [],
+        },
+        ...codingRec.recommended_models,
+      ],
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("workload=security")) {
+        return new Response(JSON.stringify(secRec), { status: 200 });
+      }
+      return new Response(JSON.stringify(codingRec), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const controller = new SetupWizardController();
+    await controller.initOnBoot();
+
+    const output = document.getElementById("wizard-commands-output") as HTMLElement;
+    expect(output.hidden).toBe(false);
+    expect(output.textContent).toContain("export CLUSTER_SECRET=$(openssl rand -hex 32)");
+    expect(output.textContent).toContain("--listen-addr 0.0.0.0:7778");
+    expect(output.textContent).toContain("--cluster-secret <CLUSTER_SECRET>");
+    expect(output.textContent).toContain("RAYON_NUM_THREADS=1 harmony");
+
+    // Clicking Cyber Security card updates CLI commands immediately WITHOUT POST /v1/swarm/profile
+    (document.querySelector('[data-workload="security"]') as HTMLElement).click();
+    await vi.waitFor(() => {
+      expect(output.textContent).toContain("--hf-model fdtn-ai/Foundation-Sec-8B-Instruct");
+    });
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+
+    // Toggle to Windows (PowerShell) -> renders $env:RAYON_NUM_THREADS="1"; harmony.exe ...
+    (document.getElementById("wizard-os-windows") as HTMLButtonElement).click();
+    expect(output.textContent).toContain('$env:RAYON_NUM_THREADS="1"; harmony.exe');
+    expect(output.textContent).toContain("$env:CLUSTER_SECRET");
+
+    // Toggle back to Linux / macOS
+    (document.getElementById("wizard-os-posix") as HTMLButtonElement).click();
+    expect(output.textContent).toContain("RAYON_NUM_THREADS=1 harmony");
+
+    const { detectDefaultShellTarget, formatCommandForShell } = await import("../src/dashboard/setup-wizard.js");
+    expect(
+      formatCommandForShell(
+        '$env:RAYON_NUM_THREADS = "4"; .\\target\\release\\harmony.exe --layers auto contribute',
+        "posix",
+      ),
+    ).toBe("RAYON_NUM_THREADS=4 harmony --layers auto contribute");
+    expect(
+      formatCommandForShell("RAYON_NUM_THREADS=1 harmony --layers auto contribute", "windows"),
+    ).toBe('$env:RAYON_NUM_THREADS="1"; harmony.exe --layers auto contribute');
+
+    vi.stubGlobal("navigator", { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" });
+    expect(detectDefaultShellTarget()).toBe("windows");
   });

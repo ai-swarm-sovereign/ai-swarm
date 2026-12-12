@@ -315,15 +315,17 @@ async function refreshMeta(): Promise<void> {
     const qMode = status.kv_quant_mode || "auto";
     kvBadgeEl.textContent = `KV: ${qMode === "fp16" ? "FP16" : "TurboQuant"} (${ratio.toFixed(2)}x)`;
     if (status.api_auth_enabled && !getAuthToken()) {
-      chatAuth.handleUnauthorized("Bearer token required", false);
+      chatAuth.handleUnauthorized("Bearer token required", true);
     } else if (!status.api_auth_enabled) {
       chatAuth.confirmAuthNotRequired();
+    } else {
+      chatAuth.confirmAuthenticated(true);
     }
     updateContextBudgetPill();
   } catch (err) {
-    if (err instanceof ApiError && err.status === 401) {
+    if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
       modelEl.textContent = "model: auth required";
-      chatAuth.handleUnauthorized(err.message, false);
+      chatAuth.handleUnauthorized(err.message, true);
     } else {
       modelEl.textContent = "model: unavailable";
     }
@@ -355,7 +357,7 @@ async function streamCompletion(
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
     const msg = err.error?.message ?? res.statusText;
-    if (res.status === 401) {
+    if (res.status === 401 || res.status === 403) {
       chatAuth.handleUnauthorized(msg, true);
     }
     card.body.innerHTML = renderMarkdown(`Error: ${msg}`);
@@ -487,7 +489,7 @@ async function runDeepResearch(
   if (!res.ok) {
     const err = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
     const msg = err.error?.message ?? res.statusText;
-    if (res.status === 401) {
+    if (res.status === 401 || res.status === 403) {
       chatAuth.handleUnauthorized(msg, true);
     }
     card.body.innerHTML = renderMarkdown(`Error: ${msg}`);
@@ -587,7 +589,7 @@ form.addEventListener("submit", (e) => {
       else await runChatOrRag(card, prompt, controller.signal, mode === "rag");
     } catch (err) {
       const isAbort = isAbortError(err, controller.signal);
-      if (err instanceof ApiError && err.status === 401) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         chatAuth.handleUnauthorized(err.message, true);
         card.body.innerHTML = renderMarkdown(
           `Error: ${err.message}. Enter your API token in the banner above.`,

@@ -93,30 +93,6 @@
           <div class="meta" id="context-upload-status"></div>
         </section>
 
-        <section class="chat-auth-banner" id="chat-auth-banner" hidden>
-          <div class="chat-auth-copy">
-            <strong>API Token Required</strong>
-            <span class="meta" id="chat-auth-message">Enter your gateway API token (HARMONY_API_KEY) to unlock chat, RAG, and research.</span>
-          </div>
-          <div class="chat-auth-controls">
-            <input
-              id="chat-token-input"
-              type="password"
-              autocomplete="one-time-code"
-              spellcheck="false"
-              data-1p-ignore
-              data-lpignore="true"
-              data-bwignore
-              placeholder="Paste Bearer token (HARMONY_API_KEY)"
-            />
-            <button type="button" class="btn-ghost" id="chat-token-toggle-vis" aria-label="Show token" aria-pressed="false">Show</button>
-            <button type="button" class="btn-primary" id="chat-token-save">Save Token</button>
-            <button type="button" class="btn-ghost" id="chat-token-clear">Clear</button>
-            <button type="button" class="btn-ghost" id="chat-token-dismiss" aria-label="Dismiss token banner">Dismiss</button>
-          </div>
-          <div id="chat-token-error" class="chat-token-error" role="alert" hidden></div>
-        </section>
-
         <div class="messages" id="messages"></div>
 
         <div class="chat-attachment-chips" id="chat-attachment-chips" aria-label="Chat attachments" hidden></div>
@@ -143,6 +119,34 @@
         <button type="button" class="btn-primary" id="snippet-submit">Ingest Snippet</button>
       </div>
     </div>
+  </div>
+
+  <div class="modal-backdrop chat-auth-overlay" id="chat-auth-overlay" hidden aria-hidden="true">
+    <section class="modal-card chat-auth-banner chat-auth-modal" id="chat-auth-banner" role="dialog" aria-modal="true" aria-labelledby="chat-auth-title" hidden>
+      <div class="chat-auth-copy">
+        <h2 id="chat-auth-title">API Token Required</h2>
+        <span class="meta" id="chat-auth-message">Enter your gateway API token (HARMONY_API_KEY) to unlock chat, RAG, and research.</span>
+      </div>
+      <div class="chat-auth-controls">
+        <input
+          id="chat-token-input"
+          type="password"
+          autocomplete="one-time-code"
+          spellcheck="false"
+          data-1p-ignore
+          data-lpignore="true"
+          data-bwignore
+          placeholder="Paste Bearer token (HARMONY_API_KEY)"
+        />
+        <button type="button" class="btn-ghost" id="chat-token-toggle-vis" aria-label="Show token" aria-pressed="false">Show</button>
+        <button type="button" class="btn-ghost" id="chat-token-clear">Clear</button>
+      </div>
+      <div id="chat-token-error" class="chat-token-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn-ghost" id="chat-token-dismiss" aria-label="Cancel token entry" hidden disabled>Cancel</button>
+        <button type="button" class="btn-primary" id="chat-token-save">Save Token</button>
+      </div>
+    </section>
   </div>
 
   <script defer src="/assets/chat.js"></script>

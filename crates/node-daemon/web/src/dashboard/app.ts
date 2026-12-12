@@ -96,8 +96,9 @@ const authModal = new AuthModalController({
 
 async function pollOnce(): Promise<void> {
   const [status, metricsText] = await Promise.all([apiGetStatus(), apiGetMetrics()]);
-  if (authModal.isOpen()) {
-    authModal.hide();
+  authModal.setAuthState(Boolean(status.api_auth_enabled), true);
+  if (authModal.isOpen() && !authModal.isManualOpen()) {
+    authModal.hide(true);
   }
   credentialsController.updateFromStatus(status);
   const metrics = parsePrometheus(metricsText);
@@ -159,7 +160,7 @@ async function pollOnce(): Promise<void> {
 export const poller = new ExponentialBackoffPoller(
   pollOnce,
   setConnectionStatus,
-  () => authModal.show(),
+  () => authModal.requireAuth(),
   Number(refreshRateEl.value || 1500),
 );
 
@@ -174,10 +175,11 @@ toggleRefreshEl.addEventListener("click", () => {
 });
 
 refreshRateEl.addEventListener("change", () => poller.setIntervalMs(Number(refreshRateEl.value || 1500)));
-mustGetElementById("set-token").addEventListener("click", () => authModal.show());
+mustGetElementById("set-token").addEventListener("click", () => authModal.openManual());
 mustGetElementById("clear-token").addEventListener("click", () => {
   setAuthToken("");
-  authModal.hide();
+  authModal.setAuthState(true, false);
+  authModal.hide(true);
   void poller.runOnce();
 });
 

@@ -117,6 +117,23 @@
   function apiGetStatus() {
     return fetchJson("/v1/swarm/status?format=json");
   }
+  async function apiVerifyTokenWithStatus(token) {
+    const trimmed = token.trim();
+    const res = await fetch("/v1/swarm/status?format=json", {
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${trimmed}`
+      }
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new ApiError(
+        errBody.error?.message ?? `/v1/swarm/status?format=json failed (${res.status})`,
+        res.status
+      );
+    }
+    return await res.json();
+  }
   function apiListDocuments() {
     return fetchJson("/v1/rag/documents");
   }
@@ -183,6 +200,7 @@
   // src/chat/auth-banner.ts
   var CHAT_INVALID_TOKEN_MESSAGE = "Authentication failed: token does not match the gateway's active API token printed in your terminal.";
   var ChatAuthBannerController = class {
+    overlayEl;
     bannerEl;
     messageEl;
     inputEl;
@@ -195,7 +213,12 @@
     verifyToken;
     onAuthenticated;
     verifying = false;
+    authRequired = false;
+    isAuthenticated = false;
+    manualOpen = false;
+    attentionTimer = null;
     constructor(options = {}) {
+      this.overlayEl = document.getElementById("chat-auth-overlay");
       this.bannerEl = document.getElementById("chat-auth-banner");
       this.messageEl = document.getElementById("chat-auth-message");
       this.inputEl = document.getElementById("chat-token-input");
@@ -205,46 +228,71 @@
       this.dismissBtn = document.getElementById("chat-token-dismiss");
       this.errorEl = document.getElementById("chat-token-error");
       this.openBtn = document.getElementById("chat-token-btn");
-      this.verifyToken = options.verifyToken ?? (() => apiGetModels());
+      this.verifyToken = options.verifyToken ?? ((token) => apiVerifyTokenWithStatus(token));
       this.onAuthenticated = options.onAuthenticated;
+      this.syncDismissControls();
       this.bindEvents();
     }
     initOnBoot() {
+      this.authRequired = false;
+      this.isAuthenticated = Boolean(getAuthToken());
       this.syncOpenButtonLabel();
       this.syncClearButton();
-      if (!getAuthToken()) {
-        this.show(
-          "Enter your gateway API token (HARMONY_API_KEY) to authenticate chat, RAG, and research requests.",
-          false
-        );
-      } else {
-        this.hide();
-      }
+      this.hide(true);
     }
     isVisible() {
       return Boolean(this.bannerEl && !this.bannerEl.hidden);
     }
+    isBlocking() {
+      return this.authRequired && !this.isAuthenticated;
+    }
+    isManualOpen() {
+      return this.manualOpen;
+    }
+    openManual() {
+      this.manualOpen = true;
+      this.show(void 0, true);
+    }
     show(promptMessage, focusInput = true) {
       if (!this.bannerEl) return;
       const wasVisible = this.isVisible();
+      if (this.overlayEl) {
+        this.overlayEl.hidden = false;
+        this.overlayEl.setAttribute("aria-hidden", "false");
+      }
       this.bannerEl.hidden = false;
       if (this.messageEl && promptMessage) {
         this.messageEl.textContent = promptMessage;
       }
+      this.syncDismissControls();
+      this.syncPageInert(this.isBlocking());
       if (!wasVisible && this.inputEl) {
         this.inputEl.type = "password";
         this.syncToggleButton();
         this.inputEl.value = getAuthToken();
-        if (focusInput) {
+        if (focusInput || this.isBlocking()) {
           this.inputEl.focus();
         }
+      } else if ((focusInput || this.isBlocking()) && this.inputEl) {
+        this.inputEl.focus();
       }
       this.syncClearButton();
       this.syncOpenButtonLabel();
     }
-    hide() {
+    hide(force = false) {
       if (!this.bannerEl) return;
+      if (!force && this.isVisible() && this.isBlocking()) {
+        this.triggerAttention();
+        return;
+      }
       this.bannerEl.hidden = true;
+      if (this.overlayEl) {
+        this.overlayEl.hidden = true;
+        this.overlayEl.setAttribute("aria-hidden", "true");
+      }
+      this.manualOpen = false;
+      this.syncPageInert(false);
+      this.clearAttention();
       if (this.inputEl) {
         this.inputEl.type = "password";
         this.syncToggleButton();
@@ -253,19 +301,35 @@
       this.syncOpenButtonLabel();
     }
     confirmAuthNotRequired() {
-      if (!getAuthToken() && this.isVisible()) {
-        this.hide();
+      this.authRequired = false;
+      this.isAuthenticated = true;
+      if (!this.manualOpen && this.isVisible()) {
+        this.hide(true);
+      } else {
+        this.syncDismissControls();
+        this.syncPageInert(false);
       }
     }
+    confirmAuthenticated(authRequired) {
+      this.authRequired = authRequired;
+      this.isAuthenticated = true;
+      if (!this.manualOpen && this.isVisible()) {
+        this.hide(true);
+      } else {
+        this.syncDismissControls();
+        this.syncPageInert(false);
+      }
+      this.syncOpenButtonLabel();
+    }
     handleUnauthorized(serverMessage, focusInput = false) {
+      this.authRequired = true;
+      this.isAuthenticated = false;
+      this.manualOpen = false;
       const clean = serverMessage?.trim();
       const detail = clean ? `API token required (${clean}). Paste your gateway bearer token below.` : "API token required. Paste your gateway bearer token below.";
-      this.show(detail, focusInput);
+      this.show(detail, focusInput || true);
       if (getAuthToken()) {
         this.showError(CHAT_INVALID_TOKEN_MESSAGE);
-      }
-      if (focusInput && this.inputEl) {
-        this.inputEl.focus();
       }
       this.syncOpenButtonLabel();
     }
@@ -276,11 +340,16 @@
     }
     clearToken() {
       setAuthToken("");
+      if (this.authRequired) {
+        this.isAuthenticated = false;
+      }
       if (this.inputEl) {
         this.inputEl.value = "";
         this.inputEl.focus();
       }
       this.clearError();
+      this.syncDismissControls();
+      this.syncPageInert(this.isBlocking() && this.isVisible());
       this.syncClearButton();
       this.syncOpenButtonLabel();
     }
@@ -289,36 +358,88 @@
       const candidate = this.inputEl.value.trim();
       if (!candidate) {
         this.showError("Please paste the API token printed in your gateway terminal.");
-        this.inputEl.focus();
+        this.focusAndSelectInput();
         return false;
       }
       this.verifying = true;
       this.saveBtn.disabled = true;
       this.saveBtn.textContent = "Verifying...";
       this.clearError();
-      setAuthToken(candidate);
-      this.syncClearButton();
-      this.syncOpenButtonLabel();
       try {
-        await this.verifyToken();
+        const status = await this.verifyToken(candidate);
+        setAuthToken(candidate);
+        this.isAuthenticated = true;
+        if (status && typeof status === "object" && "api_auth_enabled" in status) {
+          this.authRequired = Boolean(status.api_auth_enabled);
+        }
         this.clearError();
-        this.hide();
+        this.hide(true);
+        this.syncClearButton();
+        this.syncOpenButtonLabel();
         this.onAuthenticated?.();
         return true;
       } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           this.showError(CHAT_INVALID_TOKEN_MESSAGE);
         } else {
           const msg = err instanceof Error ? err.message : String(err);
           this.showError(`Failed to verify token: ${msg}`);
         }
-        this.inputEl.focus();
+        this.focusAndSelectInput();
         return false;
       } finally {
         this.verifying = false;
         this.saveBtn.disabled = false;
         this.saveBtn.textContent = "Save Token";
       }
+    }
+    focusAndSelectInput() {
+      if (!this.inputEl) return;
+      this.inputEl.focus();
+      if (typeof this.inputEl.select === "function") {
+        this.inputEl.select();
+      }
+    }
+    syncDismissControls() {
+      if (!this.dismissBtn) return;
+      const blocking = this.isBlocking();
+      this.dismissBtn.hidden = blocking;
+      this.dismissBtn.disabled = blocking;
+    }
+    syncPageInert(locked) {
+      document.body.classList.toggle("auth-locked", locked);
+      for (const child of Array.from(document.body.children)) {
+        if (child === this.overlayEl || child === this.bannerEl || child.tagName === "SCRIPT") continue;
+        if (locked) {
+          child.setAttribute("inert", "");
+          if ("inert" in child) {
+            child.inert = true;
+          }
+        } else {
+          child.removeAttribute("inert");
+          if ("inert" in child) {
+            child.inert = false;
+          }
+        }
+      }
+    }
+    clearAttention() {
+      if (this.attentionTimer !== null) {
+        clearTimeout(this.attentionTimer);
+        this.attentionTimer = null;
+      }
+      this.bannerEl?.classList.remove("auth-attention");
+    }
+    triggerAttention() {
+      this.inputEl?.focus();
+      if (!this.bannerEl) return;
+      this.clearAttention();
+      void this.bannerEl.offsetWidth;
+      this.bannerEl.classList.add("auth-attention");
+      this.attentionTimer = setTimeout(() => {
+        this.bannerEl?.classList.remove("auth-attention");
+        this.attentionTimer = null;
+      }, 300);
     }
     showError(message) {
       if (!this.errorEl) return;
@@ -349,8 +470,12 @@
     }
     bindEvents() {
       this.openBtn?.addEventListener("click", () => {
-        if (this.isVisible()) this.hide();
-        else this.show(void 0, true);
+        if (this.isVisible()) {
+          if (this.isBlocking()) this.triggerAttention();
+          else this.hide();
+        } else {
+          this.openManual();
+        }
       });
       this.saveBtn?.addEventListener("click", () => {
         void this.saveToken();
@@ -359,8 +484,34 @@
         this.clearToken();
       });
       this.dismissBtn?.addEventListener("click", () => {
+        if (this.isBlocking()) {
+          this.triggerAttention();
+          return;
+        }
         this.hide();
       });
+      this.overlayEl?.addEventListener("click", (e) => {
+        if (e.target !== this.overlayEl) return;
+        if (this.isBlocking()) {
+          this.triggerAttention();
+        } else {
+          this.hide();
+        }
+      });
+      document.addEventListener(
+        "keydown",
+        (e) => {
+          if (e.key !== "Escape" || !this.bannerEl?.isConnected || !this.isVisible()) return;
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          if (this.isBlocking()) {
+            this.triggerAttention();
+          } else {
+            this.hide();
+          }
+        },
+        true
+      );
       this.toggleVisBtn?.addEventListener("click", () => {
         this.toggleVisibility();
       });
@@ -682,7 +833,7 @@ ${prevSummary}` },
         this.options.onDocumentsChanged();
         this.options.onLayoutChange();
       } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           this.options.onUnauthorized?.(err.message);
         }
       }
@@ -712,7 +863,7 @@ ${prevSummary}` },
         }
         await this.refreshDocuments(false);
       } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           this.options.onUnauthorized?.(err.message);
         }
         const msg = err instanceof Error ? err.message : String(err);
@@ -758,6 +909,7 @@ ${prevSummary}` },
         }
       });
       window.addEventListener("paste", (e) => {
+        if (document.body.classList.contains("auth-locked")) return;
         const files = e.clipboardData?.files;
         if (!files?.length) return;
         e.preventDefault();
@@ -788,7 +940,7 @@ ${prevSummary}` },
               this.options.onDocumentDeleted?.(id);
               await this.refreshDocuments(false);
             } catch (err) {
-              if (err instanceof ApiError && err.status === 401) {
+              if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
                 this.options.onUnauthorized?.(err.message);
               }
             }
@@ -839,7 +991,7 @@ ${prevSummary}` },
             }
             await this.refreshDocuments(false);
           } catch (err) {
-            if (err instanceof ApiError && err.status === 401) {
+            if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
               this.options.onUnauthorized?.(err.message);
             }
             const msg = err instanceof Error ? err.message : String(err);
@@ -2335,15 +2487,17 @@ ${excerpts.join("\n\n")}
       const qMode = status.kv_quant_mode || "auto";
       kvBadgeEl.textContent = `KV: ${qMode === "fp16" ? "FP16" : "TurboQuant"} (${ratio.toFixed(2)}x)`;
       if (status.api_auth_enabled && !getAuthToken()) {
-        chatAuth.handleUnauthorized("Bearer token required", false);
+        chatAuth.handleUnauthorized("Bearer token required", true);
       } else if (!status.api_auth_enabled) {
         chatAuth.confirmAuthNotRequired();
+      } else {
+        chatAuth.confirmAuthenticated(true);
       }
       updateContextBudgetPill();
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         modelEl.textContent = "model: auth required";
-        chatAuth.handleUnauthorized(err.message, false);
+        chatAuth.handleUnauthorized(err.message, true);
       } else {
         modelEl.textContent = "model: unavailable";
       }
@@ -2362,7 +2516,7 @@ ${excerpts.join("\n\n")}
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       const msg = err.error?.message ?? res.statusText;
-      if (res.status === 401) {
+      if (res.status === 401 || res.status === 403) {
         chatAuth.handleUnauthorized(msg, true);
       }
       card.body.innerHTML = renderMarkdown(`Error: ${msg}`);
@@ -2473,7 +2627,7 @@ Error: ${ev.error.message ?? "stream error"}`);
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       const msg = err.error?.message ?? res.statusText;
-      if (res.status === 401) {
+      if (res.status === 401 || res.status === 403) {
         chatAuth.handleUnauthorized(msg, true);
       }
       card.body.innerHTML = renderMarkdown(`Error: ${msg}`);
@@ -2568,7 +2722,7 @@ Error: ${ev.error.message ?? "stream error"}`);
         else await runChatOrRag(card, prompt, controller.signal, mode === "rag");
       } catch (err) {
         const isAbort = isAbortError(err, controller.signal);
-        if (err instanceof ApiError && err.status === 401) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           chatAuth.handleUnauthorized(err.message, true);
           card.body.innerHTML = renderMarkdown(
             `Error: ${err.message}. Enter your API token in the banner above.`

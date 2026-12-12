@@ -22,10 +22,16 @@ body.dashboard-body {
   gap: 14px;
 }
 
-body.modal-open {
+body.modal-open,
+body.auth-locked {
   overflow: hidden !important;
   height: 100dvh;
   overscroll-behavior: none;
+}
+
+body.auth-locked .dashboard-shell {
+  pointer-events: none;
+  user-select: none;
 }
 
 .overlay {
@@ -34,6 +40,7 @@ body.modal-open {
 
 #auth-overlay {
   z-index: 70;
+  pointer-events: auto;
 }
 
 #credentials-reveal-overlay {

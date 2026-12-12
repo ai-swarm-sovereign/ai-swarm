@@ -45,7 +45,12 @@ pub(crate) fn resolve_seed_bootstrap_hint(scan: &EnvironmentScan, single_host: b
             .next()
             .is_some_and(|port| port == "7777")
     }) {
-        return format!("{}@{}", seed_peer.peer_id, seed_peer.listen_addr);
+        let addr = if let Some(port) = seed_peer.listen_addr.strip_prefix("0.0.0.0:") {
+            format!("127.0.0.1:{port}")
+        } else {
+            seed_peer.listen_addr.clone()
+        };
+        return format!("{}@{}", seed_peer.peer_id, addr);
     }
     if single_host {
         "<WORKER_1_PEER_ID>@127.0.0.1:7777".to_string()
@@ -144,10 +149,15 @@ pub(crate) fn build_advisor_command_plan(
         ("0.0.0.0:7777", "0.0.0.0:7778", "0.0.0.0:7779")
     };
     let bootstrap_hint = resolve_seed_bootstrap_hint(scan, single_host);
+    let cluster_secret_flag = if w1_listen.starts_with("0.0.0.0:") {
+        " --cluster-secret <CLUSTER_SECRET>"
+    } else {
+        ""
+    };
 
     let gw_source_flags = build_gateway_source_flags(&source_args);
     let gw_args = format!(
-        "--listen-addr {gw_listen} --bootstrap-peers {bootstrap_hint} {gw_source_flags} --rag-max-context-tokens {rag_max_context_tokens} serve --http-listen-addr {http_listen_addr}"
+        "--listen-addr {gw_listen} --bootstrap-peers {bootstrap_hint}{cluster_secret_flag} {gw_source_flags} --rag-max-context-tokens {rag_max_context_tokens} serve --http-listen-addr {http_listen_addr}"
     );
     let gw_cmd = NodeCommandSpec {
         label: "HTTP Gateway Only".to_string(),
@@ -162,13 +172,13 @@ pub(crate) fn build_advisor_command_plan(
 
     if single_node_fit {
         let w1_args = format!(
-            "--listen-addr {w1_listen} {source_flags} --layers auto --contribute-ram-gb {contribute_ram_gb:.1}{vram_flag} --rag-max-context-tokens {rag_max_context_tokens} contribute"
+            "--listen-addr {w1_listen}{cluster_secret_flag} {source_flags} --layers auto --contribute-ram-gb {contribute_ram_gb:.1}{vram_flag} --rag-max-context-tokens {rag_max_context_tokens} contribute"
         );
         let replica_w1_args = format!(
-            "--listen-addr {w1_listen} {source_flags} --layers auto --contribute-ram-gb {contribute_ram_gb:.1}{vram_flag} --rag-max-context-tokens {rag_max_context_tokens} contribute"
+            "--listen-addr {w1_listen}{cluster_secret_flag} {source_flags} --layers auto --contribute-ram-gb {contribute_ram_gb:.1}{vram_flag} --rag-max-context-tokens {rag_max_context_tokens} contribute"
         );
         let replica_w2_args = format!(
-            "--listen-addr {w2_listen} --bootstrap-peers {bootstrap_hint} {source_flags} --layers auto --contribute-ram-gb {contribute_ram_gb:.1}{vram_flag} contribute"
+            "--listen-addr {w2_listen} --bootstrap-peers {bootstrap_hint}{cluster_secret_flag} {source_flags} --layers auto --contribute-ram-gb {contribute_ram_gb:.1}{vram_flag} contribute"
         );
         return AdvisorCommandPlan {
             node_commands: vec![
@@ -205,10 +215,10 @@ pub(crate) fn build_advisor_command_plan(
 
     let (w1_layers, w2_layers) = resolve_split_slices(total_layers, partial_slice);
     let w1_args = format!(
-        "--listen-addr {w1_listen} {source_flags} --layers {w1_layers} --contribute-ram-gb {contribute_ram_gb:.1}{vram_flag} --rag-max-context-tokens {rag_max_context_tokens} contribute"
+        "--listen-addr {w1_listen}{cluster_secret_flag} {source_flags} --layers {w1_layers} --contribute-ram-gb {contribute_ram_gb:.1}{vram_flag} --rag-max-context-tokens {rag_max_context_tokens} contribute"
     );
     let w2_args = format!(
-        "--listen-addr {w2_listen} --bootstrap-peers {bootstrap_hint} {source_flags} --layers {w2_layers} --contribute-ram-gb {contribute_ram_gb:.1}{vram_flag} contribute"
+        "--listen-addr {w2_listen} --bootstrap-peers {bootstrap_hint}{cluster_secret_flag} {source_flags} --layers {w2_layers} --contribute-ram-gb {contribute_ram_gb:.1}{vram_flag} contribute"
     );
 
     AdvisorCommandPlan {

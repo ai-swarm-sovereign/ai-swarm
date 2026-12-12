@@ -727,6 +727,45 @@ fn test_seed_bootstrap_resolver_strictly_prefers_port_7777_over_7778_and_7779() 
     assert!(cmds_lan[2]
         .command
         .contains("--bootstrap-peers <WORKER_1_PEER_ID>@<SEED_IP>:7777"));
+    for cmd in &cmds_lan {
+        assert!(
+            cmd.command.contains("--cluster-secret <CLUSTER_SECRET>"),
+            "expected --cluster-secret placeholder on non-loopback 0.0.0.0 command: {}",
+            cmd.command
+        );
+    }
+    assert!(cmds_lan[1].command.contains("--listen-addr 0.0.0.0:7778"));
+
+    let plan_lan = crate::orchestrator::advisor_commands::build_advisor_command_plan(
+        &registry,
+        "huggingface",
+        "Qwen/Qwen2.5-Coder-7B-Instruct",
+        12.0,
+        0.0,
+        8,
+        4,
+        2560,
+        "auto",
+        28,
+        5.2,
+        &scan_lan,
+        "127.0.0.1:8787",
+        false,
+    );
+    assert_eq!(plan_lan.replica_node_commands.len(), 3);
+    assert!(plan_lan.replica_node_commands[0]
+        .command
+        .contains("--listen-addr 0.0.0.0:7777"));
+    assert!(plan_lan.replica_node_commands[1]
+        .command
+        .contains("--listen-addr 0.0.0.0:7778"));
+    for cmd in &plan_lan.replica_node_commands {
+        assert!(
+            cmd.command.contains("--cluster-secret <CLUSTER_SECRET>"),
+            "expected --cluster-secret on replica command: {}",
+            cmd.command
+        );
+    }
 }
 
 #[test]

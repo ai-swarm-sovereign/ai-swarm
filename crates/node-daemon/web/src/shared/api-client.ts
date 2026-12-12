@@ -172,6 +172,24 @@ export function apiGetStatus(): Promise<SwarmStatus> {
   return fetchJson<SwarmStatus>("/v1/swarm/status?format=json");
 }
 
+export async function apiVerifyTokenWithStatus(token: string): Promise<SwarmStatus> {
+  const trimmed = token.trim();
+  const res = await fetch("/v1/swarm/status?format=json", {
+    headers: {
+      Accept: "application/json",
+      Authorization: `Bearer ${trimmed}`,
+    },
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
+    throw new ApiError(
+      errBody.error?.message ?? `/v1/swarm/status?format=json failed (${res.status})`,
+      res.status,
+    );
+  }
+  return (await res.json()) as SwarmStatus;
+}
+
 export function apiGetMetrics(): Promise<string> {
   return fetchText("/metrics?format=prom", "text/plain");
 }
@@ -393,9 +411,9 @@ export class ExponentialBackoffPoller {
       this.onStatusChange(true, "");
     } catch (err) {
       this.failureCount += 1;
-      if (err instanceof ApiError && err.status === 401) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         this.onUnauthorized?.();
-        this.onStatusChange(false, "401");
+        this.onStatusChange(false, String(err.status));
       } else {
         this.onStatusChange(false, `retry #${this.failureCount}`);
       }
